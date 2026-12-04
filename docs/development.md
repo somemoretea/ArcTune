@@ -1,6 +1,6 @@
 # Set up an Arc Pro B70
 
-Monitoring works without changing your driver. The development version guides driver installation and enrollment from the dashboard. **Version 1.1.0 lacks these helpers.** Use matching source and package versions. Existing installations with working tuning can skip setup.
+Monitoring works without changing your driver. ArcTune 1.2 guides driver installation and enrollment from the dashboard. Use matching source and package versions. Existing installations with working tuning can skip setup.
 
 The clean build has been verified. The staging and enrollment sequence still needs a full test on a separate physical installation. Kernel changes can prevent boot. Unstable voltage can hang the PC and corrupt unsaved work. Read [Recovery](recovery.md) first.
 

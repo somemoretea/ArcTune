@@ -27,7 +27,7 @@ sudo systemctl disable --now arctune-sleep.service arctune.service
 sudo cp -a /var/lib/arctune "/var/backups/arctune-state-$(date +%s)"
 ```
 
-Power off fully. Start the supported kernel at independently confirmed factory settings with the controller still disabled. Find each board’s PCI address locally using `lspci -Dnn`. Replace DEVICE below with the affected address. Run both commands for each affected card. The second command requires the development version or later.
+Power off fully. Start the supported kernel at independently confirmed factory settings with the controller still disabled. Find each board’s PCI address locally using `lspci -Dnn`. Replace DEVICE below with the affected address. Run both commands for each affected card. The second command requires ArcTune 1.2 or later.
 
 ```sh
 cd /usr/lib/arctune

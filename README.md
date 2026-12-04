@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/arctune.svg" width="82" alt=""></p>
 <h1 align="center">ArcTune</h1>
-<p align="center">Monitor power, tune voltage and compare Intel Arc GPUs on Linux.</p>
+<p align="center">Undervolt Intel Arc GPUs on Linux for more performance at the same power limit.</p>
 <p align="center">
 <a href="https://github.com/somemoretea/ArcTune/releases/latest"><img alt="Stable release" src="https://img.shields.io/github/v/release/somemoretea/ArcTune?label=Download&color=19876e"></a>
 <a href="https://github.com/somemoretea/ArcTune/actions/workflows/checks.yml"><img alt="Checks" src="https://github.com/somemoretea/ArcTune/actions/workflows/checks.yml/badge.svg"></a>
@@ -9,54 +9,38 @@
 
 **[Download for Debian and Ubuntu](https://github.com/somemoretea/ArcTune/releases/latest)** · [Setup](docs/development.md) · [Benchmarks](docs/benchmarks.md) · [Recovery](docs/recovery.md)
 
-![Two Arc Pro B70 cards with separate telemetry and verified settings](docs/images/overview.png)
+## Why undervolt?
+
+A power cap limits how many watts the GPU can draw. Lowering voltage can help it sustain higher clocks within that limit.
+
+On an Arc Pro B70, **−50 mV delivered 9.5% more decode tokens per second at the same 275 W cap** in a paired 27B inference test.
+
+| 275 W cap | Prompt clock | Decode | Total time | Board energy |
+|---|---:|---:|---:|---:|
+| Factory voltage | 2,573 MHz | 43.5 tok/s | 106.3 s | 8.11 Wh |
+| −50 mV | 2,672 MHz | 47.6 tok/s | 102.5 s | 7.72 Wh |
+
+One run per setting, with 126,000 input and 1,024 output tokens. [More power limits, repeated runs and failures](docs/benchmarks.md)
+
+## What held up in daily use
+
+- **−35 mV at 230 W** stayed stable on both of our B70s across models and coding workloads up to 256K context. Larger contexts remain untested.
+- **−50 and −60 mV** were reliable for us only with smaller models at 32K context or less. Some longer benchmarks passed, but multi-day coding and testing sessions crashed.
+
+Stability varies by card. Start at factory settings and test your own workload before enabling automatic restoration.
+
+![ArcTune showing separate voltage curves and power controls](docs/images/tuning.png)
 
 ## Get started
 
-1. Download the `.deb` from the latest release, [verify it](docs/releases.md#installation-and-recovery) and open it with your software installer.
-2. Launch **ArcTune → Hardware** to check available sensors and tuning support.
-3. For undervolting, read [setup](docs/development.md) and [recovery](docs/recovery.md), then choose **Hardware → Enable tuning** on a supported system. ArcTune builds the driver and guides you through factory verification. You choose when to power off.
+1. [Verify the download](docs/releases.md#installation-and-recovery) and install the `.deb`.
+2. Open **Hardware** to check support. Monitoring uses available Linux sensors.
+3. For B70 undervolting, review [setup](docs/development.md) and [recovery](docs/recovery.md), then select **Enable tuning**.
 
-The screenshots and guided setup describe the 1.2 development build. The published 1.1.0 package lacks the setup helpers. To build this checkout, run `./packaging/build-deb.sh`.
+Guided setup targets Ubuntu x86-64, dracut and kernel `7.2.6-070206-generic`. The driver builds successfully. A fresh installation through the entire boot and recovery sequence still needs independent hardware testing.
 
-## Compatibility
+![Two B70s with independent settings and combined power monitoring](docs/images/overview.png)
 
-| Hardware | Monitoring | Voltage and power controls |
-|---|---|---|
-| Arc Pro B70 | Tested on two cards | Tested with patched Xe on Linux 7.2.6 |
-| Other Intel GPUs | Depends on exposed sensors | Unsupported in the current controller |
-| Multiple B70s | Combined power and individual readings | Independent per-card curves and limits |
+[Report hardware](https://github.com/somemoretea/ArcTune/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Roadmap](docs/roadmap.md)
 
-The new setup helpers target Ubuntu x86-64 with kernel `7.2.6-070206-generic`. A clean module build passed. Full first-time deployment on another physical system still needs validation.
-
-## Tune one card at a time
-
-See applied and pending curves, adjust voltage in whole millivolts, set power and clock limits, and save named profiles. Try a timed change before keeping it. Startup and wake restoration are optional.
-
-![Applied offset, power limit and factory voltage curve](docs/images/tuning.png)
-
-The displayed values are examples from one card. An unstable offset can crash the system before a timed rollback. Start at factory settings.
-
-## What did tuning save?
-
-On one B70, a 230 W cap and −60 mV used **14.5% less board energy** than factory settings across three requests per setting. Completion took **2.2% longer**.
-
-[![Energy per inference request](docs/images/energy.svg)](docs/benchmarks.md)
-
-[Measurements, methodology and failed runs](docs/benchmarks.md) · [CSV](docs/benchmarks.csv)
-
-## Common questions
-
-**Can I monitor without a patched driver?** Yes, where Linux exposes readings. Unavailable sensors may show a dash.
-
-**Will a kernel update keep tuning working?** Check Hardware after updating. A new kernel can require a matching Xe build.
-
-**Does ArcTune upload my settings?** Profiles and recordings stay local. Optional daily release checks contact GitHub. Compatibility reports are exported locally for review.
-
-**Can I undo changes?** Select **Factory settings → Apply** on each card. See [Recovery](docs/recovery.md) if the system cannot start normally.
-
-## Community
-
-[Report hardware](https://github.com/somemoretea/ArcTune/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Roadmap](docs/roadmap.md) · [Release process](docs/releases.md)
-
-Independent community software. Thanks to [exzile](https://github.com/exzile/intel-arc-pro-fan-control) for the original Xe voltage-curve research. [Credits and licensing](NOTICE.md)
+Independent community project. Thanks to [exzile](https://github.com/exzile/intel-arc-pro-fan-control) for the Xe voltage-curve research. [Credits](NOTICE.md)
