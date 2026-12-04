@@ -11,3 +11,19 @@ jobs:
           persist-credentials: false
       - run: /usr/bin/python3 -m unittest discover -s tests -v
       - run: python3 -m compileall -q arctune
+  clean-install:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install and launch without hardware
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update -qq
+          apt-get install -y python3
+          sh packaging/build-deb.sh /tmp/arctune.deb
+          apt-get install -y /tmp/arctune.deb xvfb xauth dbus-x11
+          useradd -m tester
+          cp tests/desktop_smoke.py /tmp/smoke.py
+          runuser -u tester -- env GTK_A11Y=none GSK_RENDERER=cairo timeout 30 dbus-run-session -- xvfb-run -a python3 /tmp/smoke.py

@@ -1,6 +1,7 @@
 """ArcTune desktop."""
 
 import argparse
+import subprocess
 import threading
 import json
 import math
@@ -19,6 +20,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 from . import VERSION, updates
 from .core import Recording, Sensors, Settings, atomic, curve, discover
 from .service import request
+from .setup import KERNEL
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 DATA = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share")) / "arctune"
@@ -38,6 +40,13 @@ CSS = b"""
 .primary:disabled {opacity:.42;}
 scale highlight {background:#32b89b;}
 """
+
+
+def guide(page):
+    local = ASSETS.parent / "docs" / (page + ".md")
+    if local.is_file():
+        return local.as_uri()
+    return f"https://github.com/{updates.REPO}/blob/main/docs/{page}.md"
 
 
 def box(vertical=False, gap=10, style=None):
@@ -190,6 +199,8 @@ class Window(Adw.ApplicationWindow):
         self.index = 0
         self.page = "Overview"
         self.metric = "power"
+        self.setup_busy = False
+        self.setup_messages = {}
         self.tick_count = 0
         self.profiles_path = DATA / "profiles.json"
         self.profiles = (
@@ -297,6 +308,7 @@ class Window(Adw.ApplicationWindow):
         self.body.append(self.notice)
         if self.page == "Updates":
             self.updates_page()
+            self.update()
             return
         if not self.cards:
             self.body.append(label("No Intel GPUs detected"))
@@ -442,8 +454,7 @@ class Window(Adw.ApplicationWindow):
         c = d.control
         if not c:
             p = self.panel("Monitoring only")
-            text = d.error or "ArcTune driver and service required"
-            p.append(label(text, "muted"))
+            self.setup_panel(p, d)
             return
         actual = c.current
         draft = d.draft or actual
@@ -962,29 +973,119 @@ class Window(Adw.ApplicationWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def setup_panel(self, p, d):
+        supported = d.name == "Arc Pro B70"
+        kernel = os.uname().release
+        compatible = kernel == KERNEL and os.uname().machine == "x86_64"
+        driver = (d.path / "tile0/gt0/arctune").is_dir()
+        for title, value in [
+            ("GPU", d.name if supported else "Monitoring only"),
+            ("Kernel", kernel + (" · Tested" if compatible else " · Untested")),
+            (
+                "Sensors",
+                "Available"
+                if any(v is not None for v in d.history[-1].values())
+                else "No readings",
+            ),
+            ("Tuning driver", "Detected" if driver else "Missing"),
+            ("Controller", "Connected" if d.control else "Disconnected"),
+        ]:
+            p.append(row(label(title, grow=True), label(value, "muted")))
+        if d.control:
+            return
+        if supported and compatible and driver:
+            confirm = Gtk.CheckButton(
+                label="Factory settings confirmed after a full power-off"
+            )
+            confirm.set_tooltip_text(
+                "Check against a known stock configuration with other tuning tools disabled. Setup compares two boots and grants this account control of all enrolled GPUs."
+            )
+            start = button(
+                "Set up tuning",
+                "Save or verify this card’s factory reference. Administrator approval required.",
+                lambda: self.start_setup(d),
+                "primary",
+            )
+            start.set_sensitive(False)
+            confirm.connect(
+                "toggled",
+                lambda c: start.set_sensitive(c.get_active() and not self.setup_busy),
+            )
+            p.append(confirm)
+            access = label(
+                "Setup grants this account control of all enrolled GPUs.", "muted"
+            )
+            access.set_wrap(True)
+            p.append(access)
+            p.append(start)
+        status = self.setup_messages.get(d.path, d.error)
+        if status:
+            msg = label(status, "muted")
+            msg.set_wrap(True)
+            p.append(msg)
+        p.append(
+            row(
+                *[
+                    Gtk.LinkButton(
+                        uri=guide(page),
+                        label=title,
+                    )
+                    for page, title in [
+                        ("development", "Setup guide"),
+                        ("recovery", "Recovery"),
+                    ]
+                ]
+            )
+        )
+
+    def start_setup(self, d):
+        if self.setup_busy:
+            return
+        self.setup_busy = True
+        self.setup_messages[d.path] = "Checking factory settings…"
+        self.render()
+
+        def done(message):
+            self.setup_busy = False
+            self.setup_messages[d.path] = message
+            self.render()
+            return False
+
+        def worker():
+            try:
+                result = subprocess.run(
+                    [
+                        "/usr/bin/pkexec",
+                        "/usr/bin/python3",
+                        "-IB",
+                        "/usr/lib/arctune/arctune/setup.py",
+                        d.path.name,
+                        "--confirmed-factory",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                message = (
+                    result.stdout if not result.returncode else result.stderr
+                ).strip() or "Setup cancelled."
+            except OSError as exc:
+                message = str(exc)
+            GLib.idle_add(done, message)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def hardware(self):
         for i, d in enumerate(self.cards):
             p = self.panel(f"GPU {i + 1}   ·   {d.name}")
-            if d.error:
-                p.append(label(d.error))
-            node = d.path / "tile0/gt0/arctune"
-            for name, status in (
-                (
-                    "Sensors",
-                    "Available"
-                    if any(v is not None for v in d.history[-1].values())
-                    else "Unavailable",
-                ),
-                ("Tuning driver", "Detected" if node.is_dir() else "Unavailable"),
-                ("Controller", "Connected" if d.control else "Unavailable"),
-            ):
-                p.append(row(label(name, grow=True), label(status, "muted")))
+            self.setup_panel(p, d)
         self.body.append(
             button(
                 "Export compatibility report",
                 "Includes GPU family, available readings and control status",
                 lambda: self.export(
                     {
+                        "version": VERSION,
+                        "kernel": os.uname().release.split("-")[0],
                         "devices": [
                             {
                                 "model": d.name,

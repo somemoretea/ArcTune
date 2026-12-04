@@ -287,6 +287,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--enroll-confirmed-factory", metavar="DEVICE")
     parser.add_argument("--disable-restore", metavar="DEVICE")
+    parser.add_argument("--recover-confirmed-factory", metavar="DEVICE")
     args = parser.parse_args()
     require(os.geteuid() == 0, "Administrator required")
     # Device nodes can appear after the service starts during boot.
@@ -304,6 +305,13 @@ def main():
     missing = expected - {board.path.stem for board in boards.values()}
     if missing:
         print(f"Missing {len(missing)} enrolled device(s)", flush=True)
+    if args.recover_confirmed_factory:
+        from .setup import recover
+        require(not Path(SOCKET).exists(),
+                "Stop the controller before recovery")
+        recover(boards[args.recover_confirmed_factory])
+        print("Factory settings verified. Automatic restoration is off.")
+        return
     if args.disable_restore:
         boards[args.disable_restore].disable_restore()
         return

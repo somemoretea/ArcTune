@@ -1,33 +1,62 @@
-# ArcTune
+<p align="center"><img src="assets/arctune.svg" width="82" alt=""></p>
+<h1 align="center">ArcTune</h1>
+<p align="center">Monitor power, tune voltage and compare Intel Arc GPUs on Linux.</p>
+<p align="center">
+<a href="https://github.com/somemoretea/ArcTune/releases/latest"><img alt="Stable release" src="https://img.shields.io/github/v/release/somemoretea/ArcTune?label=Download&color=19876e"></a>
+<a href="https://github.com/somemoretea/ArcTune/actions/workflows/checks.yml"><img alt="Checks" src="https://github.com/somemoretea/ArcTune/actions/workflows/checks.yml/badge.svg"></a>
+<a href="LICENSE"><img alt="GPL v2" src="https://img.shields.io/badge/license-GPL%20v2-blue"></a>
+</p>
 
-Monitor Intel GPUs, adjust power and voltage, and compare energy use on Linux.
+**[Download for Debian and Ubuntu](https://github.com/somemoretea/ArcTune/releases/latest)** · [Setup](docs/development.md) · [Benchmarks](docs/benchmarks.md) · [Recovery](docs/recovery.md)
 
-- Independent settings and verified voltage curves for each supported card
-- Whole-millivolt adjustments, clock limits and named profiles
-- Timed trials with automatic rollback
-- Optional startup and wake restoration
-- Temperature, power, fan and clock history with local session exports
+![Two Arc Pro B70 cards with separate telemetry and verified settings](docs/images/overview.png)
 
-## Installation
+## Get started
 
-[Download the latest release](https://github.com/somemoretea/ArcTune/releases/latest) · [Verify the download](docs/releases.md#installation-and-recovery)
+1. Download the `.deb` from the latest release, [verify it](docs/releases.md#installation-and-recovery) and open it with your software installer.
+2. Launch **ArcTune → Hardware** to check available sensors and tuning support.
+3. For undervolting, read [driver setup](docs/development.md) and [recovery](docs/recovery.md) first. Installing the dashboard alone leaves the kernel driver unchanged.
 
-On Debian or Ubuntu, open the `.deb` with your software installer, then launch **ArcTune** from Applications. To build from source, run `./packaging/build-deb.sh`.
+The screenshots and guided setup describe the 1.2 development build. The published 1.1.0 package lacks the setup helpers. To build this checkout, run `./packaging/build-deb.sh`.
 
-**Undervolting requires a patched Xe driver.** The included [kernel patch](kernel/xe-7.2.6.patch) targets Linux 7.2.6. Review [hardware integration](docs/development.md) before planning a driver build.
+## Compatibility
 
-Monitoring uses available Linux sensors. Tuning additionally requires the matching Xe driver, an enrolled factory baseline and authorized access to the controller. The application package includes service definitions. Installing it alone does not replace a kernel driver or authorize users.
+| Hardware | Monitoring | Voltage and power controls |
+|---|---|---|
+| Arc Pro B70 | Tested on two cards | Tested with patched Xe on Linux 7.2.6 |
+| Other Intel GPUs | Depends on exposed sensors | Unsupported in the current controller |
+| Multiple B70s | Combined power and individual readings | Independent per-card curves and limits |
 
-## Hardware support
+The new setup helpers target Ubuntu x86-64 with kernel `7.2.6-070206-generic`. A clean module build passed. Full first-time deployment on another physical system still needs validation.
 
-Arc Pro B70 tuning has been exercised on two cards with Linux 7.2.6, including independent voltage changes, timed and manual rollback and deep sleep restoration. Other Intel devices can expose monitoring data. Compatibility varies by board, firmware and kernel.
+## Tune one card at a time
 
-Begin at factory settings. An accepted voltage curve can still be unstable during workloads. The advanced range is a software limit. Check your own hardware before enabling automatic restoration.
+See applied and pending curves, adjust voltage in whole millivolts, set power and clock limits, and save named profiles. Try a timed change before keeping it. Startup and wake restoration are optional.
 
-## Updates
+![Applied offset, power limit and factory voltage curve](docs/images/tuning.png)
 
-Select **Updates** to check GitHub Releases, read changes and install a verified update. Daily notifications are optional. Profiles and startup settings stay in place. Driver changes are handled separately. See [release setup](docs/releases.md).
+The displayed values are examples from one card. An unstable offset can crash the system before a timed rollback. Start at factory settings.
 
-Profiles and sessions stay in the user's application data directory. The controller stores factory baselines and restoration settings separately under `/var/lib/arctune`.
+## What did tuning save?
 
-[Contributing](CONTRIBUTING.md) · [Hardware integration](docs/development.md) · [Credits](NOTICE.md)
+On one B70, a 230 W cap and −60 mV used **14.5% less board energy** than factory settings across three requests per setting. Completion took **2.2% longer**.
+
+[![Energy per inference request](docs/images/energy.svg)](docs/benchmarks.md)
+
+[Measurements, methodology and failed runs](docs/benchmarks.md) · [CSV](docs/benchmarks.csv)
+
+## Common questions
+
+**Can I monitor without a patched driver?** Yes, where Linux exposes readings. Unavailable sensors may show a dash.
+
+**Will a kernel update keep tuning working?** Check Hardware after updating. A new kernel can require a matching Xe build.
+
+**Does ArcTune upload my settings?** Profiles and recordings stay local. Optional daily release checks contact GitHub. Compatibility reports are exported locally for review.
+
+**Can I undo changes?** Select **Factory settings → Apply** on each card. See [Recovery](docs/recovery.md) if the system cannot start normally.
+
+## Community
+
+[Report hardware](https://github.com/somemoretea/ArcTune/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Roadmap](docs/roadmap.md) · [Release process](docs/releases.md)
+
+Independent community software. Thanks to [exzile](https://github.com/exzile/intel-arc-pro-fan-control) for the original Xe voltage-curve research. [Credits and licensing](NOTICE.md)
