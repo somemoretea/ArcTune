@@ -9,6 +9,8 @@
 
 **[Download for Debian and Ubuntu](https://github.com/somemoretea/ArcTune/releases/latest)** · [Setup](docs/development.md) · [Benchmarks](docs/benchmarks.md) · [Recovery](docs/recovery.md)
 
+The 1.3 source on main adds local profile controls, saved-session comparisons and per-GPU or combined energy tracking. [1.3 changes](docs/notes/1.3.0.md)
+
 <a name="why-undervolt"></a>
 
 ## Performance on our Arc Pro B70
