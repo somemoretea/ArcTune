@@ -1,0 +1,7 @@
+[Unit]
+Description=Check for ArcTune releases during desktop sessions
+[Timer]
+OnStartupSec=3min
+OnUnitActiveSec=1h
+[Install]
+WantedBy=timers.target

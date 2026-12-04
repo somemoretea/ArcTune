@@ -1,0 +1,42 @@
+name: Publish ArcTune
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  release:
+    # Preserve the original signed package distributed before automated releases.
+    if: github.ref_name != 'v1.1.0'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate tag and test
+        run: |
+          version=$(python3 -c 'from arctune import VERSION; from arctune.releases import number; number(VERSION); print(VERSION)')
+          test "$GITHUB_REF_NAME" = "v$version"
+          test -s "docs/notes/$version.md"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          python3 -m unittest discover -s tests -v
+          mkdir dist
+          sh packaging/build-deb.sh "$PWD/dist/arctune_${version}_all.deb"
+      - name: Sign and verify
+        env:
+          SIGNING_KEY: ${{ secrets.ARCTUNE_SIGNING_KEY }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          python3 -m arctune.releases dist "$key" "docs/notes/$VERSION.md"
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* packaging/release-public.pem kernel/*.patch --verify-tag --title "ArcTune $VERSION" --notes-file "docs/notes/$VERSION.md"

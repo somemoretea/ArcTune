@@ -1,0 +1,8 @@
+[Unit]
+Description=Check for signed ArcTune releases
+[Service]
+Type=oneshot
+WorkingDirectory=/usr/lib/arctune
+ExecStart=/usr/bin/python3 -BEs -m arctune.updates
+NoNewPrivileges=yes
+TimeoutStartSec=3min

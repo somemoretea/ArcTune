@@ -1,0 +1,1042 @@
+"""ArcTune desktop."""
+
+import argparse
+import threading
+import json
+import math
+import os
+import time
+from collections import deque
+from dataclasses import asdict
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+from . import VERSION, updates
+from .core import Recording, Sensors, Settings, atomic, curve, discover
+from .service import request
+
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
+DATA = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share")) / "arctune"
+VERT = Gtk.Orientation.VERTICAL
+CSS = b"""
+.rail {background:alpha(@window_fg_color,.038);border-right:1px solid alpha(@window_fg_color,.09);}
+.panel {background:@card_bg_color;border:1px solid alpha(@window_fg_color,.09);border-radius:16px;padding:18px;}
+.big {font-size:26px;font-weight:750;font-feature-settings:"tnum";}
+.brand {font-size:20px;font-weight:800;letter-spacing:-.5px;}
+.heading2 {font-size:17px;font-weight:700;}
+.muted {opacity:.72;}
+.tag {background:alpha(#28b998,.14);border-radius:16px;padding:5px 12px;font-weight:600;}
+
+.nav {padding:10px 14px;border-radius:10px;}
+.nav:checked {background:alpha(#35b89d,.19);}
+.primary {background:#83ebc9;color:#102c28;font-weight:750;padding:9px 23px;}
+.primary:disabled {opacity:.42;}
+scale highlight {background:#32b89b;}
+"""
+
+
+def box(vertical=False, gap=10, style=None):
+    widget = Gtk.Box(
+        orientation=VERT if vertical else Gtk.Orientation.HORIZONTAL, spacing=gap
+    )
+    if style:
+        widget.add_css_class(style)
+    return widget
+
+
+def pad(widget, n):
+    for edge in ("top", "bottom", "start", "end"):
+        getattr(widget, "set_margin_" + edge)(n)
+    return widget
+
+
+def label(text, style=None, grow=False):
+    w = Gtk.Label(label=text, xalign=0, hexpand=grow)
+    if style:
+        w.add_css_class(style)
+    return w
+
+
+def button(text, tip, callback, style=None):
+    b = Gtk.Button(label=text, tooltip_text=tip)
+    if style:
+        b.add_css_class(style)
+    b.connect("clicked", lambda *_: callback())
+    return b
+
+
+def clear(w):
+    while w.get_first_child():
+        w.remove(w.get_first_child())
+
+
+def row(*items):
+    w = box()
+    for item in items:
+        w.append(item)
+    return w
+
+
+def fmt(v, unit=""):
+    return "—" if v is None else f"{v:,.0f}{unit}".replace("-", "−")
+
+
+def graph(lines, height=134):
+    area = Gtk.DrawingArea(content_height=height, hexpand=True)
+
+    def draw(_, cr, width, h):
+        sets = lines()
+        values = [v for seq, _ in sets for v in seq if v is not None]
+        if not values:
+            return
+        lo, hi = min(values), max(values)
+        span = max(hi - lo, 10)
+        cr.set_line_width(1)
+        for i in range(5):
+            y = 8 + (h - 16) * i / 4
+            cr.set_source_rgba(0.5, 0.56, 0.63, 0.18)
+            cr.move_to(0, y)
+            cr.line_to(width, y)
+            cr.stroke()
+            cr.set_source_rgba(0.5, 0.56, 0.63, 1)
+            cr.move_to(1, y + 4)
+            cr.show_text(f"{lo + span * (1 - i / 4):.0f}")
+        for seq, color in sets:
+            cr.set_source_rgb(*color)
+            cr.set_line_width(2.4)
+            for i, v in enumerate(seq):
+                if v is None:
+                    cr.stroke()
+                    continue
+                x = 48 + (width - 53) * i / max(len(seq) - 1, 1)
+                y = h - 8 - (v - lo) * (h - 16) / span
+                if cr.has_current_point():
+                    cr.line_to(x, y)
+                else:
+                    cr.move_to(x, y)
+            cr.stroke()
+
+    area.set_draw_func(draw)
+    return area
+
+
+class Remote:
+    def __init__(self, device):
+        self.device = device
+        self.refresh()
+
+    def call(self, action, **fields):
+        data = request(self.device, action, **fields)
+        self.current = Settings(**data["current"])
+        self.factory = Settings(**data["factory"])
+        self.baseline = data["baseline"]
+        self.trial = (data["deadline"],) if data["deadline"] else None
+
+    def refresh(self):
+        self.call("status")
+
+    def apply(self, settings, advanced, trial=False):
+        self.call(
+            "trial" if trial else "apply", settings=asdict(settings), advanced=advanced
+        )
+
+    def finish(self, keep):
+        self.call("keep" if keep else "revert")
+
+
+class Device:
+    def __init__(self, path, name):
+        self.name = name
+        self.path = path
+        self.history = deque(maxlen=120)
+        self.recording = None
+        self.draft = None
+        self.advanced = False
+        self.error = ""
+        self.control = None
+        self.sensors = Sensors(path)
+        self.remote = True
+        if self.remote:
+            self.refresh()
+        self.history.append(self.sensors.sample())
+
+    def refresh(self):
+        try:
+            if not (self.path / "tile0/gt0/arctune").exists():
+                self.control = None
+                self.error = ""
+                return
+            self.control = Remote(self.path.name)
+            self.error = ""
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.control = None
+            self.error = str(exc)
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(
+            application=app, title="ArcTune", default_width=1100, default_height=820
+        )
+        self.update_busy = False
+        self.update_status = "Checking for updates…"
+        self.candidate = None
+        self.syncing = False
+        self.index = 0
+        self.page = "Overview"
+        self.metric = "power"
+        self.tick_count = 0
+        self.profiles_path = DATA / "profiles.json"
+        self.profiles = (
+            json.loads(self.profiles_path.read_text())
+            if self.profiles_path.exists()
+            else {}
+        )
+        self.cards = [Device(p, n) for p, n in discover()]
+        root = box(True, 0)
+        bar = Adw.HeaderBar()
+        bar.set_title_widget(Gtk.Box())
+        root.append(bar)
+        shell = box(False, 0)
+        root.append(shell)
+        rail = box(True, 0, "rail")
+        shell.append(rail)
+        side = pad(box(True, 12), 18)
+        rail.append(side)
+        logo = Gtk.Image.new_from_file(str(ASSETS / "arctune.svg"))
+        logo.set_pixel_size(38)
+        side.append(row(logo, label("ArcTune", "brand")))
+        side.append(Gtk.Separator())
+        self.selector = Gtk.DropDown.new_from_strings(
+            [f"GPU {i + 1}   {d.name}" for i, d in enumerate(self.cards)]
+        )
+        self.selector.connect("notify::selected", self.switch)
+        side.append(self.selector)
+        self.nav = {}
+        for title, icon in [
+            ("Overview", "view-grid-symbolic"),
+            ("Tuning", "preferences-system-symbolic"),
+            ("Profiles", "folder-symbolic"),
+            ("Sessions", "media-record-symbolic"),
+            ("Hardware", "computer-symbolic"),
+        ]:
+            b = Gtk.ToggleButton()
+            b.set_child(row(Gtk.Image.new_from_icon_name(icon), label(title)))
+            b.add_css_class("flat")
+            b.add_css_class("nav")
+            if self.nav:
+                b.set_group(self.nav["Overview"])
+            b.connect("clicked", lambda _, t=title: self.go(t))
+            self.nav[title] = b
+            side.append(b)
+        spacer = box()
+        spacer.set_vexpand(True)
+        side.append(spacer)
+        side.set_vexpand(True)
+        self.version_button = button(
+            "Updates   ·   " + VERSION,
+            "Version and updates",
+            lambda: self.go("Updates"),
+            "flat",
+        )
+        side.append(self.version_button)
+        self.scroll = Gtk.ScrolledWindow(
+            hexpand=True, vexpand=True, hscrollbar_policy=Gtk.PolicyType.AUTOMATIC
+        )
+        self.body = pad(box(True, 16), 26)
+        self.scroll.set_child(self.body)
+        shell.append(self.scroll)
+        self.set_content(root)
+        self.nav["Overview"].set_active(True)
+        self.render()
+        self.timer = GLib.timeout_add_seconds(1, self.tick)
+        self.connect("close-request", self.close_window)
+        self.installed_update = False
+        self.check_updates("local")
+        self.update_timer = GLib.timeout_add_seconds(300, self.poll_releases)
+
+    def close_window(self, *_):
+        GLib.source_remove(self.timer)
+        GLib.source_remove(self.update_timer)
+        return False
+
+    @property
+    def card(self):
+        return self.cards[self.index]
+
+    def switch(self, *_):
+        self.index = self.selector.get_selected()
+        self.render()
+
+    def go(self, page):
+        self.page = page
+        for title, item in self.nav.items():
+            item.set_active(title == page)
+        self.render()
+
+    def panel(self, title=None):
+        p = box(True, 12, "panel")
+        if title:
+            p.append(label(title, "heading2"))
+        self.body.append(p)
+        return p
+
+    def render(self):
+        clear(self.body)
+        self.updates = []
+        self.body.append(label(self.page, "big", True))
+        self.scroll.get_vadjustment().set_value(0)
+        self.notice = label("", "error")
+        self.notice.set_wrap(True)
+        self.notice.set_visible(False)
+        self.body.append(self.notice)
+        if self.page == "Updates":
+            self.updates_page()
+            return
+        if not self.cards:
+            self.body.append(label("No Intel GPUs detected"))
+            return
+        getattr(
+            self, "profile_page" if self.page == "Profiles" else self.page.lower()
+        )()
+        self.update()
+
+    def message(self, text):
+        self.notice.set_text(text)
+        self.notice.set_visible(bool(text))
+
+    def update(self):
+        for fn in self.updates:
+            fn()
+
+    def tick(self):
+        self.tick_count += 1
+        redraw = False
+        for d in self.cards:
+            now = time.monotonic()
+            old = (d.control.current, bool(d.control.trial)) if d.control else None
+            if d.remote and (
+                self.tick_count % (30 if d.control else 5) == 0
+                or (d.control and d.control.trial)
+            ):
+                d.refresh()
+            new = (d.control.current, bool(d.control.trial)) if d.control else None
+            if old != new:
+                d.draft = None
+                redraw = True
+            data = d.sensors.sample()
+            d.history.append(data)
+            if d.recording:
+                d.recording.samples.append((now, data))
+        if redraw:
+            self.render()
+        else:
+            self.update()
+        return True
+
+    def overview(self):
+        total = label("", "big")
+        self.body.append(row(label("Combined board power", "muted", True), total))
+
+        def combined():
+            powers = [d.history[-1].get("power") for d in self.cards]
+            total.set_text(fmt(sum(powers) if None not in powers else None, " W"))
+
+        self.updates.append(combined)
+        for i, d in enumerate(self.cards):
+            p = self.panel()
+            status = "Verified" if d.control else "Monitoring"
+            p.append(
+                row(
+                    label(f"{d.name}   ·   GPU {i + 1}", "heading2", True),
+                    label(status, "tag"),
+                )
+            )
+            metrics = box()
+            metrics.set_homogeneous(True)
+            for title, key, unit in [
+                ("Power", "power", " W"),
+                ("Core", "core", " °C"),
+                ("Clock", "clock", " MHz"),
+                ("Memory", "memory", " °C"),
+                ("Fan", "fan", " RPM"),
+            ]:
+                col = box(True, 4)
+                col.append(label(title, "muted"))
+                value = label("", "heading2")
+                col.append(value)
+                metrics.append(col)
+                self.updates.append(
+                    lambda v=value, k=key, u=unit, c=d: v.set_text(
+                        fmt(c.history[-1].get(k), u)
+                    )
+                )
+            p.append(metrics)
+            detail = label("", "muted", True)
+
+            def refresh(c=d, w=detail):
+                offset = fmt(c.control.current.offset, " mV") if c.control else "—"
+                w.set_text(
+                    "Offset  "
+                    + offset
+                    + "     Limit  "
+                    + fmt(c.history[-1].get("cap"), " W")
+                )
+
+            self.updates.append(refresh)
+
+            def select(index=i):
+                self.selector.set_selected(index)
+                self.go("Tuning")
+
+            p.append(
+                row(
+                    detail,
+                    button(
+                        "Tune" if d.control else "Inspect", "Open this card", select
+                    ),
+                )
+            )
+        p = self.panel()
+        fields = {
+            "Power (W)": "power",
+            "Clock (MHz)": "clock",
+            "Core (°C)": "core",
+            "Memory (°C)": "memory",
+            "Fan (RPM)": "fan",
+        }
+        picker = Gtk.DropDown.new_from_strings(list(fields))
+        picker.set_selected(list(fields.values()).index(self.metric))
+
+        def change(*_):
+            self.metric = list(fields.values())[picker.get_selected()]
+
+        picker.connect("notify::selected", change)
+        p.append(row(label("History", "heading2", True), picker))
+        chart = graph(
+            lambda: [
+                ([s.get(self.metric) for s in d.history], color(i))
+                for i, d in enumerate(self.cards)
+            ]
+        )
+        p.append(chart)
+        self.updates.append(chart.queue_draw)
+        legend = box()
+        for i in range(len(self.cards)):
+            text = label("")
+            text.set_markup(
+                '<span foreground="#'
+                + "".join(f"{int(v * 255):02x}" for v in color(i))
+                + f'">●</span>  GPU {i + 1}'
+            )
+            legend.append(text)
+        p.append(legend)
+
+    def tuning(self):
+        d = self.card
+        c = d.control
+        if not c:
+            p = self.panel("Monitoring only")
+            text = d.error or "ArcTune driver and service required"
+            p.append(label(text, "muted"))
+            return
+        actual = c.current
+        draft = d.draft or actual
+        p = self.panel()
+        p.append(
+            row(
+                label("Applied", "heading2", True),
+                label(
+                    fmt(actual.offset, " mV") + "   /   " + fmt(actual.watts, " W"),
+                    "tag",
+                ),
+            )
+        )
+        if c.trial:
+            countdown = label("", "big")
+            p.append(countdown)
+            self.updates.append(
+                lambda: countdown.set_text(
+                    f"{max(0, math.ceil(d.control.trial[0] - time.monotonic()))} s remaining"
+                    if d.control and d.control.trial
+                    else ""
+                )
+            )
+            p.append(
+                row(
+                    button(
+                        "Revert",
+                        "Restore the preceding settings",
+                        lambda: self.finish(False),
+                    ),
+                    button(
+                        "Keep",
+                        "Confirm this trial and save its restore options",
+                        lambda: self.finish(True),
+                        "primary",
+                    ),
+                )
+            )
+            return
+        self.syncing = True
+        self.advanced = Gtk.Switch(
+            active=d.advanced or draft.offset < -50, valign=Gtk.Align.CENTER
+        )
+        self.advanced.set_tooltip_text(
+            "Extend the range to −100 mV. Deep undervolts can crash the system."
+        )
+        p.append(row(label("Advanced range", "muted", True), self.advanced))
+        self.offset = self.slider(
+            p,
+            "Voltage offset",
+            "mV",
+            -100 if self.advanced.get_active() else -50,
+            0,
+            draft.offset,
+            "Changes each voltage point relative to the factory curve. The factory floor is preserved.",
+        )
+        self.power = self.slider(
+            p,
+            "Power limit",
+            "W",
+            100,
+            c.factory.watts,
+            draft.watts,
+            "Sustained board power limit",
+        )
+        self.low = Gtk.SpinButton.new_with_range(400, c.factory.high, 1)
+        self.low.set_value(draft.low)
+        self.high = Gtk.SpinButton.new_with_range(400, c.factory.high, 1)
+        self.high.set_value(draft.high)
+        expand = Gtk.Expander(label="Clock limits")
+        expand.set_child(
+            row(
+                label("Min MHz", grow=True),
+                self.low,
+                label("Max MHz", grow=True),
+                self.high,
+            )
+        )
+        p.append(expand)
+        self.boot = Gtk.CheckButton(label="Apply at startup", active=draft.boot)
+        self.wake = Gtk.CheckButton(label="Restore after sleep", active=draft.wake)
+        self.boot.set_tooltip_text(
+            "Save this choice with Apply or Keep. Starts even when the window is closed."
+        )
+        self.wake.set_tooltip_text(
+            "Restore the confirmed settings after waking when supported."
+        )
+        p.append(row(self.boot, self.wake))
+        self.pending = label("", "muted", True)
+        self.test = button(
+            "Test 60 s",
+            "Automatically revert unless you choose Keep",
+            lambda: self.apply(True),
+        )
+        self.apply_button = button(
+            "Apply",
+            "Apply settings and save the selected restore options",
+            lambda: self.apply(False),
+            "primary",
+        )
+        p.append(
+            row(
+                self.pending,
+                button("Discard", "Reset the edits", lambda: self.stage(actual)),
+                self.test,
+                self.apply_button,
+            )
+        )
+        p = self.panel("Voltage curve")
+        legend = box()
+        for title, shade in [
+            ("Factory", "#8792a2"),
+            ("Applied", "#15af85"),
+            ("Pending", "#408de8"),
+        ]:
+            item = label("")
+            item.set_markup(f'<span foreground="{shade}">●</span>  {title}')
+            legend.append(item)
+        legend.append(label("mV", "muted"))
+        p.append(legend)
+        self.chart = graph(
+            lambda: (
+                [
+                    (c.baseline, (0.52, 0.55, 0.61)),
+                    (curve(c.baseline, actual.offset), color(0)),
+                ]
+                + (
+                    [(curve(c.baseline, self.values().offset), color(1))]
+                    if self.values().offset != actual.offset
+                    else []
+                )
+            )
+        )
+        self.chart.set_tooltip_text(
+            "Millivolts across the voltage points. The pending curve includes the per-card floor."
+        )
+        p.append(self.chart)
+        p.append(
+            row(
+                button(
+                    "Stock voltage",
+                    "Stage zero offset and retain other settings",
+                    lambda: self.offset.set_value(0),
+                ),
+                button(
+                    "Factory settings",
+                    "Stage the original limits and disable automatic restore",
+                    lambda: self.stage(c.factory),
+                ),
+                button("Save profile", "Name the current draft", self.save_profile),
+            )
+        )
+        for spin in (self.offset, self.power, self.low, self.high):
+            spin.connect("value-changed", self.edit)
+        for toggle in (self.boot, self.wake):
+            toggle.connect("toggled", self.edit)
+        self.advanced.connect("notify::active", self.range_changed)
+        self.syncing = False
+        self.edit()
+
+    def slider(self, p, title, unit, low, high, value, tip):
+        adj = Gtk.Adjustment(
+            value=value, lower=low, upper=high, step_increment=1, page_increment=5
+        )
+        spin = Gtk.SpinButton(
+            adjustment=adj, numeric=True, snap_to_ticks=True, width_chars=5
+        )
+        scale = Gtk.Scale(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            adjustment=adj,
+            draw_value=False,
+            hexpand=True,
+        )
+        scale.set_round_digits(0)
+        for w in (scale, spin):
+            w.set_tooltip_text(tip)
+        p.append(row(label(title, grow=True), spin, label(unit, "muted")))
+        p.append(scale)
+        return spin
+
+    def values(self):
+        return Settings(
+            *(
+                w.get_value_as_int()
+                for w in (self.offset, self.power, self.low, self.high)
+            ),
+            self.boot.get_active(),
+            self.wake.get_active(),
+        )
+
+    def range_changed(self, *_):
+        self.card.advanced = self.advanced.get_active()
+        self.offset.get_adjustment().set_lower(-100 if self.card.advanced else -50)
+        self.edit()
+
+    def edit(self, *_):
+        if self.syncing:
+            return
+        d = self.card
+        value = self.values()
+        d.draft = value
+        changed = value != d.control.current
+        try:
+            value.validate(d.control.factory, self.advanced.get_active())
+            self.pending.set_text("Pending changes" if changed else "Up to date")
+            self.message(
+                "Deep undervolt · risk of instability" if value.offset < -50 else ""
+            )
+        except ValueError as exc:
+            self.pending.set_text(str(exc))
+            changed = False
+        self.test.set_sensitive(changed)
+        self.apply_button.set_sensitive(changed)
+        self.chart.queue_draw()
+
+    def stage(self, value):
+        self.card.draft = value
+        self.go("Tuning")
+
+    def operation(self, fn):
+        d = self.card
+        try:
+            fn()
+            d.draft = None
+            self.render()
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if d.remote:
+                d.refresh()
+            self.render()
+            self.message(str(exc))
+
+    def apply(self, trial):
+        self.operation(
+            lambda: self.card.control.apply(
+                self.values(), self.advanced.get_active(), trial
+            )
+        )
+
+    def finish(self, keep):
+        self.operation(lambda: self.card.control.finish(keep))
+
+    def save_profile(self):
+        value = self.values()
+        try:
+            value.validate(self.card.control.factory, self.advanced.get_active())
+        except ValueError as exc:
+            self.message(str(exc))
+            return
+        dialog = Gtk.Dialog(title="Save profile", transient_for=self, modal=True)
+        entry = Gtk.Entry(placeholder_text="Profile name", max_length=40)
+        dialog.get_content_area().append(pad(entry, 18))
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Save", Gtk.ResponseType.OK)
+
+        def done(_, response):
+            name = entry.get_text().strip()
+            if response == Gtk.ResponseType.OK and name:
+                if name in self.profiles:
+                    self.message("Choose a unique name")
+                else:
+                    self.profiles[name] = asdict(value)
+                    atomic(self.profiles_path, self.profiles)
+                    self.go("Profiles")
+            dialog.close()
+
+        dialog.connect("response", done)
+        dialog.present()
+
+    def profile_page(self):
+        if not self.profiles:
+            self.panel().append(label("No saved profiles", "muted"))
+        for name, data in self.profiles.items():
+            value = Settings(**data)
+            p = self.panel(name)
+            use = button(
+                "Load", "Stage on the selected GPU", lambda v=value: self.stage(v)
+            )
+            use.set_sensitive(
+                bool(
+                    self.card.control
+                    and not self.card.control.trial
+                    and value.watts <= self.card.control.factory.watts
+                    and value.high <= self.card.control.factory.high
+                )
+            )
+            p.append(
+                row(
+                    label(
+                        fmt(value.offset, " mV") + "   /   " + fmt(value.watts, " W"),
+                        grow=True,
+                    ),
+                    use,
+                    button(
+                        "Delete",
+                        "Remove this named profile",
+                        lambda n=name: self.delete(n),
+                    ),
+                )
+            )
+
+    def delete(self, name):
+        del self.profiles[name]
+        atomic(self.profiles_path, self.profiles)
+        self.render()
+
+    def sessions(self):
+        d = self.card
+        p = self.panel(d.name)
+        duration = label("", "big", True)
+        if d.recording:
+            self.updates.append(
+                lambda: duration.set_text(f"{len(d.recording.samples)} samples")
+            )
+        else:
+            duration.set_text("Idle")
+        p.append(
+            row(
+                duration,
+                button(
+                    "Stop & save" if d.recording else "Record",
+                    "Measure this GPU while your workload runs",
+                    self.record,
+                ),
+            )
+        )
+        files = sorted(
+            DATA.glob("live-session-*.json"),
+            reverse=True,
+        )
+        for path in files[:12]:
+            result = json.loads(path.read_text())
+            stats = result["summary"]
+            p = self.panel(result["label"])
+            settings = result.get("settings_at_start")
+            if settings:
+                p.append(
+                    label(
+                        fmt(settings["offset"], " mV")
+                        + "   /   "
+                        + fmt(settings["watts"], " W"),
+                        "muted",
+                    )
+                )
+
+            def mean(k, stats=stats):
+                return stats.get(k, {}).get("mean")
+
+            p.append(
+                label(
+                    f"{stats['seconds']:.1f} s     "
+                    + fmt(mean("power"), " W")
+                    + "     "
+                    + fmt(mean("clock"), " MHz")
+                    + "     "
+                    + fmt(mean("core"), " °C")
+                    + "     "
+                    + str(stats["energy_wh"] if stats["energy_wh"] is not None else "—")
+                    + " Wh"
+                )
+            )
+            p.append(
+                button(
+                    "Export",
+                    "Choose where to save this recording",
+                    lambda r=result: self.export(r),
+                )
+            )
+
+    def record(self):
+        d = self.card
+        if d.recording:
+            r = d.recording
+            result = {
+                "label": time.strftime("%d %b  %H:%M") + f"   ·   GPU {self.index + 1}",
+                "summary": r.summary(),
+                "settings_at_start": r.settings,
+                "samples": [(round(t - r.start, 3), values) for t, values in r.samples],
+            }
+            atomic(
+                DATA / f"live-session-{time.time_ns()}.json",
+                result,
+            )
+            d.recording = None
+        else:
+            d.recording = Recording()
+            d.recording.settings = asdict(d.control.current) if d.control else None
+        self.render()
+
+    def export(self, data):
+        chooser = Gtk.FileChooserNative(
+            title="Export", transient_for=self, action=Gtk.FileChooserAction.SAVE
+        )
+        chooser.set_current_name("arctune-report.json")
+
+        def save(_, response):
+            if response == Gtk.ResponseType.ACCEPT:
+                atomic(Path(chooser.get_file().get_path()), data)
+
+        chooser.connect("response", save)
+        chooser.show()
+
+    def poll_releases(self):
+        if not self.installed_update and updates.automatic():
+            self.check_updates("local")
+        return True
+
+    def updates_page(self):
+        panel = self.panel("ArcTune  " + VERSION)
+        status = label(self.update_status, "muted")
+        status.set_wrap(True)
+        panel.append(status)
+        daily = Gtk.Switch(active=updates.automatic(), valign=Gtk.Align.CENTER)
+        daily.set_tooltip_text(
+            "Check GitHub daily and notify me about stable releases."
+        )
+        daily.connect("notify::active", self.toggle_daily)
+        panel.append(row(label("Check automatically", grow=True), daily))
+        actions = box()
+        check = button(
+            "Check for updates",
+            "GitHub Releases · " + updates.REPO,
+            lambda: self.check_updates("refresh"),
+        )
+        check.set_sensitive(not self.update_busy and not self.installed_update)
+        actions.append(check)
+        if self.candidate:
+            version = self.candidate["version"]
+            install = button(
+                "Install " + version,
+                "Verify and install with administrator approval. Finish recordings and trials first.",
+                lambda: self.check_updates("install"),
+                "primary",
+            )
+
+            def sensitivity():
+                install.set_sensitive(not self.update_busy and not self.testing())
+
+            self.updates.append(sensitivity)
+            actions.append(install)
+            notes = self.panel("What’s new")
+            path = updates.ROOT / "components.json"
+            if path.exists():
+                previous = json.loads(path.read_text())
+                for key, message in [
+                    ("controller", "Controller update · Restart required"),
+                    (
+                        "driver",
+                        "Driver available separately · Check kernel compatibility",
+                    ),
+                ]:
+                    if previous[key] != self.candidate[key]:
+                        notes.append(label(message, "muted"))
+            body = label(self.candidate["notes"])
+            body.set_wrap(True)
+            body.set_wrap_mode(2)
+            body.set_selectable(True)
+            notes.append(body)
+            notes.append(
+                Gtk.LinkButton(
+                    uri=f"https://github.com/{updates.REPO}/releases/tag/v{version}",
+                    label="View on GitHub",
+                )
+            )
+        panel.append(actions)
+
+    def testing(self):
+        return any(d.recording or (d.control and d.control.trial) for d in self.cards)
+
+    def toggle_daily(self, switch, *_):
+        atomic(updates.CONFIG, {"daily": switch.get_active()})
+        if switch.get_active() and not self.installed_update:
+            self.check_updates("local")
+
+    def check_updates(self, action):
+        if (
+            self.update_busy
+            or self.installed_update
+            or (action == "install" and self.testing())
+        ):
+            return
+        candidate = self.candidate
+        self.update_busy = True
+        if action != "local":
+            self.update_status = (
+                "Verifying and installing…" if action == "install" else "Checking…"
+            )
+            if self.page == "Updates":
+                self.render()
+
+        def done(message, info, installed):
+            self.update_busy = False
+            self.installed_update = installed
+            self.update_status = message
+            self.candidate = info
+            self.version_button.set_label(
+                "Reopen ArcTune"
+                if installed
+                else "Update available"
+                if info
+                else "Updates   ·   " + VERSION
+            )
+            if self.page == "Updates":
+                self.render()
+            return False
+
+        def worker():
+            try:
+                result = (
+                    updates.install(candidate)
+                    if action == "install"
+                    else updates.check(action == "refresh")
+                )
+                GLib.idle_add(done, *result, action == "install")
+            except Exception as error:
+                GLib.idle_add(done, str(error), candidate, False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def hardware(self):
+        for i, d in enumerate(self.cards):
+            p = self.panel(f"GPU {i + 1}   ·   {d.name}")
+            if d.error:
+                p.append(label(d.error))
+            node = d.path / "tile0/gt0/arctune"
+            for name, status in (
+                (
+                    "Sensors",
+                    "Available"
+                    if any(v is not None for v in d.history[-1].values())
+                    else "Unavailable",
+                ),
+                ("Tuning driver", "Detected" if node.is_dir() else "Unavailable"),
+                ("Controller", "Connected" if d.control else "Unavailable"),
+            ):
+                p.append(row(label(name, grow=True), label(status, "muted")))
+        self.body.append(
+            button(
+                "Export compatibility report",
+                "Includes GPU family, available readings and control status",
+                lambda: self.export(
+                    {
+                        "devices": [
+                            {
+                                "model": d.name,
+                                "metrics": [
+                                    k for k, v in d.history[-1].items() if v is not None
+                                ],
+                                "tuning": bool(d.control),
+                            }
+                            for d in self.cards
+                        ],
+                    }
+                ),
+            )
+        )
+
+
+def color(i):
+    return [
+        (0.07, 0.73, 0.55),
+        (0.25, 0.58, 0.99),
+        (0.93, 0.61, 0.21),
+        (0.75, 0.43, 0.92),
+    ][i % 4]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.parse_args()
+    app = Adw.Application(
+        application_id="io.github.arctune.ArcTune",
+        flags=Gio.ApplicationFlags.DEFAULT_FLAGS,
+    )
+
+    def activate(app):
+        if app.get_active_window():
+            app.get_active_window().present()
+            return
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(
+            str(ASSETS)
+        )
+        Gtk.Window.set_default_icon_name("arctune")
+        Window(app).present()
+
+    app.connect("activate", activate)
+    app.run([])
+
+
+if __name__ == "__main__":
+    main()

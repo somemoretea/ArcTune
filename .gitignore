@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.venv/
+*.ko*
+*.log
+*.json
+*.zip
+
+*.deb
+*.key
+*.pem
+!packaging/release-public.pem

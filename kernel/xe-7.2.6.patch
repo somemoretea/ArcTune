@@ -1,0 +1,484 @@
+--- a/drivers/gpu/drm/xe/Makefile
++++ b/drivers/gpu/drm/xe/Makefile
+@@ -57,6 +57,7 @@
+ 	xe_gt_ccs_mode.o \
+ 	xe_gt_clock.o \
+ 	xe_gt_freq.o \
++	xe_arctune.o \
+ 	xe_gt_idle.o \
+ 	xe_gt_mcr.o \
+ 	xe_gt_sysfs.o \
+--- a/drivers/gpu/drm/xe/xe_gt.c
++++ b/drivers/gpu/drm/xe/xe_gt.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "xe_gt.h"
++#include "xe_arctune.h"
+ 
+ #include <linux/minmax.h>
+ 
+@@ -741,6 +742,10 @@
+ 	if (err)
+ 		return err;
+ 
++	err = xe_arctune_init(gt);
++	if (err)
++		return err;
++
+ 	xe_force_wake_init_engines(gt, gt_to_fw(gt));
+ 
+ 	err = gt_init_with_all_forcewake(gt);
+--- a/drivers/gpu/drm/xe/xe_gt_types.h
++++ b/drivers/gpu/drm/xe/xe_gt_types.h
+@@ -116,6 +116,7 @@
+  * separate GTs within a tile.
+  */
+ struct xe_gt {
++	struct arctune_state *arctune;
+ 	/** @tile: Backpointer to GT's tile */
+ 	struct xe_tile *tile;
+ 
+--- /dev/null
++++ b/drivers/gpu/drm/xe/xe_arctune.h
+@@ -0,0 +1,6 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef XE_ARCTUNE_H
++#define XE_ARCTUNE_H
++struct xe_gt;
++int xe_arctune_init(struct xe_gt *gt);
++#endif
+--- /dev/null
++++ b/drivers/gpu/drm/xe/xe_arctune.c
+@@ -0,0 +1,431 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* ArcTune experimental Xe interface. See NOTICE.md for provenance. */
++#include <linux/cleanup.h>
++#include <linux/kobject.h>
++#include <linux/mutex.h>
++#include <linux/pci.h>
++#include <linux/sysfs.h>
++#include <drm/drm_managed.h>
++#include "xe_device.h"
++#include "xe_force_wake.h"
++#include "xe_gt.h"
++#include "xe_gt_sysfs.h"
++#include "xe_pcode.h"
++#include "xe_pcode_api.h"
++#include "xe_pm.h"
++#include "xe_arctune.h"
++
++#define VF_COUNT 86
++static DEFINE_MUTEX(vf_lock);
++struct arctune_state {
++ u16 stock[VF_COUNT];
++ bool enrolled;
++ int requested_offset;
++ bool faulted, session_attempted, session_ready, failure_saved;
++ u32 failure_values[VF_COUNT], failure_extra[VF_COUNT], read_extra[VF_COUNT];
++ int failure_count, failure_index, failure_offset, failure_rc;
++ const char *failure_reason;
++};
++static struct arctune_state *state_for(struct xe_tile *tile)
++{
++ return tile->primary_gt->arctune;
++}
++
++static void save_failure(struct xe_tile *tile, const u32 *curve, int count,
++                         int index, int offset, int rc, const char *reason)
++{
++	struct arctune_state *s = state_for(tile);
++	dev_err(tile_to_xe(tile)->drm.dev,
++		"ArcTune curve validation offset=%d reason=%s index=%d count=%d ret=%d\n",
++		offset, reason, index, count, rc);
++	if (s->failure_saved)
++		return;
++	memcpy(s->failure_values, curve, sizeof(s->failure_values));
++	memcpy(s->failure_extra, s->read_extra, sizeof(s->failure_extra));
++	s->failure_count = count;
++	s->failure_index = index;
++	s->failure_offset = offset;
++	s->failure_rc = rc;
++	s->failure_reason = reason;
++	s->failure_saved = true;
++}
++
++/* Caller holds vf_lock, runtime PM and GT forcewake. Read only the known
++ * 86-point domain. Capture the table before validation/recovery overwrites it.
++ */
++static int read_curve(struct xe_tile *tile, u32 *curve, int offset)
++{
++	struct arctune_state *s = state_for(tile);
++	int i, ret;
++	memset(s->read_extra, 0, sizeof(s->read_extra));
++	for (i = 0; i < VF_COUNT; i++) {
++		curve[i] = i;
++		ret = xe_pcode_read(tile, PCODE_MBOX(0x5d, 8, 0x13),
++				    &curve[i], &s->read_extra[i]);
++		if (ret) {
++			save_failure(tile, curve, i + 1, i, offset, ret, "mailbox-read");
++			return ret;
++		}
++	}
++	for (i = 0; i < VF_COUNT; i++) {
++		const char *reason = NULL;
++		if (s->read_extra[i])
++			reason = "nonzero-data1";
++		else if ((curve[i] & 255) != i)
++			reason = "index-mismatch";
++		else if ((curve[i] >> 8) < 400 || (curve[i] >> 8) > 1200)
++			reason = "voltage-range";
++		else if (i && (curve[i] >> 8) < (curve[i - 1] >> 8))
++			reason = "nonmonotonic";
++		if (reason) {
++			save_failure(tile, curve, VF_COUNT, i, offset, -EINVAL, reason);
++			return -EINVAL;
++		}
++	}
++	return 0;
++}
++
++static const u16 *stock_for(struct xe_tile *tile)
++{
++ return state_for(tile)->stock;
++}
++
++static int target_mv(struct xe_tile *tile, int index, int offset)
++{
++	const u16 *stock_mv = stock_for(tile);
++	return max_t(int, stock_mv[index] + offset, stock_mv[0]);
++}
++
++static int write_curve(struct xe_tile *tile, int offset)
++{
++	u32 out0 = 0, out1 = 0;
++	int i, ret;
++	/* Voltage writes follow an explicitly successful session test. */
++	for (i = 0; i < VF_COUNT; i++) {
++		ret = xe_pcode_write64_timeout(tile, PCODE_MBOX(0x5d, 0xa, 3),
++				(target_mv(tile, i, offset) << 8) | i, 0, 1);
++		if (ret) {
++			dev_err(tile_to_xe(tile)->drm.dev, "ArcTune diagnostic point-write offset=%d index=%d mv=%d accepted_before=%d ret=%d\n", offset, i, target_mv(tile, i, offset), i, ret);
++			return ret;
++		}
++	}
++	ret = xe_pcode_read(tile, PCODE_MBOX(0x5d, 0xb, 3), &out0, &out1);
++	dev_info(tile_to_xe(tile)->drm.dev, "ArcTune diagnostic finalize offset=%d ret=%d out0=0x%08x out1=0x%08x\n", offset, ret, out0, out1);
++	if (ret)
++		return ret;
++	out0 = out1 = 0;
++	ret = xe_pcode_read(tile, PCODE_MBOX(0x5e, 8, 0x73), &out0, &out1);
++	dev_info(tile_to_xe(tile)->drm.dev, "ArcTune diagnostic apply-status offset=%d ret=%d out0=0x%08x out1=0x%08x\n", offset, ret, out0, out1);
++	return ret;
++}
++
++static int verify_curve(struct xe_tile *tile, int offset)
++{
++ u32 curve[VF_COUNT];
++ int i, ret;
++
++ if (!state_for(tile)->enrolled)
++  return -ENODATA;
++ ret = read_curve(tile, curve, offset);
++ if (ret)
++  return ret;
++ for (i = 0; i < VF_COUNT; i++)
++  if ((curve[i] >> 8) != target_mv(tile, i, offset))
++   return -ERANGE;
++ return 0;
++}
++
++/* Enrollment requires an independently confirmed factory baseline in userspace.
++ * The caller sends the exact expected table. Never substitute a new baseline. */
++static ssize_t enroll_store(struct kobject *kobj, struct kobj_attribute *attr,
++                            const char *buf, size_t count)
++{
++ struct xe_gt *gt = kobj_to_gt(kobj->parent);
++ struct xe_device *xe = gt_to_xe(gt);
++ struct xe_tile *tile = gt_to_tile(gt);
++ struct arctune_state *s = state_for(tile);
++ u32 curve[VF_COUNT];
++ u16 expected[VF_COUNT];
++ unsigned int fw_ref;
++ int i, ret;
++ char *copy __free(kfree) = kstrndup(buf, count, GFP_KERNEL);
++ char *cursor = copy;
++
++ if (!copy)
++  return -ENOMEM;
++ for (i = 0; i < VF_COUNT; i++) {
++  char *token = strsep(&cursor, " ");
++  if (!token || kstrtou16(token, 10, &expected[i]))
++   return -EINVAL;
++ }
++ if (cursor)
++  return -EINVAL;
++ guard(mutex)(&vf_lock);
++ if (s->faulted || s->enrolled)
++  return -EBUSY;
++ guard(xe_pm_runtime)(xe);
++ fw_ref = xe_force_wake_get(gt_to_fw(gt), XE_FORCEWAKE_ALL);
++ ret = -ETIMEDOUT;
++ if (!xe_force_wake_ref_has_domain(fw_ref, XE_FW_GT))
++  goto out;
++ ret = read_curve(tile, curve, 0);
++ if (ret)
++  goto out;
++ for (i = 0; i < VF_COUNT; i++)
++  if (expected[i] != (curve[i] >> 8)) {
++   ret = -ERANGE;
++   goto out;
++  }
++ memcpy(s->stock, expected, sizeof(expected));
++ s->enrolled = true;
++out:
++ xe_force_wake_put(gt_to_fw(gt), fw_ref);
++ return ret ? ret : (ssize_t)count;
++}
++
++static ssize_t session_test_show(struct kobject *kobj, struct kobj_attribute *attr,
++                                 char *buf)
++{
++	struct xe_gt *gt = kobj_to_gt(kobj->parent);
++	struct arctune_state *s = state_for(gt_to_tile(gt));
++	guard(mutex)(&vf_lock);
++	return sysfs_emit(buf, "enrolled=%d attempted=%d ready=%d faulted=%d\n", s->enrolled,
++			 s->session_attempted, s->session_ready, s->faulted);
++}
++
++static ssize_t session_test_store(struct kobject *kobj, struct kobj_attribute *attr,
++                                  const char *buf, size_t count)
++{
++	struct xe_gt *gt = kobj_to_gt(kobj->parent);
++	struct xe_device *xe = gt_to_xe(gt);
++	struct xe_tile *tile = xe_device_get_root_tile(xe);
++	struct arctune_state *s = state_for(tile);
++	static const u8 subcommands[] = { 4, 3, 2 };
++	static const u32 inputs[] = { 1, 0, 0 };
++	unsigned int fw_ref;
++	int i, value, ret, check;
++
++	if (kstrtoint(buf, 10, &value) || value != 1)
++		return -EINVAL;
++	guard(mutex)(&vf_lock);
++	if (s->faulted || s->session_attempted || s->requested_offset)
++		return -EBUSY;
++	guard(xe_pm_runtime)(xe);
++	fw_ref = xe_force_wake_get(gt_to_fw(gt), XE_FORCEWAKE_ALL);
++	if (!xe_force_wake_ref_has_domain(fw_ref, XE_FW_GT)) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++	ret = verify_curve(tile, 0);
++	if (ret)
++		goto out;
++	s->session_attempted = true;
++	for (i = 0; i < ARRAY_SIZE(subcommands); i++) {
++		ret = xe_pcode_write64_timeout(tile,
++			PCODE_MBOX(0x5f, subcommands[i], 0), inputs[i], 0, 1);
++		dev_info(xe->drm.dev,
++			 "ArcTune session step=%d subcommand=0x%x input0=%u ret=%d\n",
++			 i + 1, subcommands[i], inputs[i], ret);
++		if (ret)
++			break;
++	}
++	/* Readback is performed even after refusal; never try an alternate write. */
++	check = verify_curve(tile, 0);
++	dev_info(xe->drm.dev, "ArcTune session stock-curve verification ret=%d\n", check);
++	if (!ret)
++		ret = check;
++	s->session_ready = !ret;
++	if (ret)
++		s->faulted = true;
++out:
++	xe_force_wake_put(gt_to_fw(gt), fw_ref);
++	return ret ? ret : (ssize_t)count;
++}
++
++static ssize_t offset_mv_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct xe_gt *gt = kobj_to_gt(kobj->parent);
++	struct arctune_state *s = state_for(gt_to_tile(gt));
++	guard(mutex)(&vf_lock);
++	if (s->faulted)
++		return -EIO;
++	return sysfs_emit(buf, "%d\n", s->requested_offset);
++}
++
++static ssize_t offset_mv_store(struct kobject *kobj, struct kobj_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct xe_gt *gt = kobj_to_gt(kobj->parent);
++	struct xe_device *xe = gt_to_xe(gt);
++	struct xe_tile *tile = xe_device_get_root_tile(xe);
++	struct arctune_state *s = state_for(tile);
++	unsigned int fw_ref;
++	int offset, ret, restore_ret;
++
++	ret = kstrtoint(buf, 10, &offset);
++	if (ret || offset > 0 || offset < -100)
++  return -EINVAL;
++ guard(mutex)(&vf_lock);
++	if (s->faulted)
++		return -EIO;
++	if (offset && !s->session_ready)
++		return -EACCES;
++	guard(xe_pm_runtime)(xe);
++	fw_ref = xe_force_wake_get(gt_to_fw(gt), XE_FORCEWAKE_ALL);
++	if (!xe_force_wake_ref_has_domain(fw_ref, XE_FW_GT)) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++	/* Validate existing state before writing; never guess a baseline. */
++	ret = verify_curve(tile, s->requested_offset);
++	if (ret)
++		goto out;
++	if (offset == s->requested_offset)
++		goto out;
++	ret = write_curve(tile, offset);
++	if (!ret)
++		ret = verify_curve(tile, offset);
++	if (ret) {
++		restore_ret = write_curve(tile, 0);
++		if (!restore_ret)
++			restore_ret = verify_curve(tile, 0);
++		s->requested_offset = 0;
++		s->faulted = true; /* Failed trial requires investigation, even after restore. */
++		dev_err(xe->drm.dev, "ArcTune trial failed (%d), stock restore result %d\n", ret, restore_ret);
++	} else {
++		s->requested_offset = offset;
++		dev_info(xe->drm.dev, "ArcTune trial requested %d mV, bounded curve readback verified\n", offset);
++	}
++out:
++	xe_force_wake_put(gt_to_fw(gt), fw_ref);
++	return ret ? ret : (ssize_t)count;
++}
++
++static ssize_t vf_raw_show(struct kobject *kobj, struct kobj_attribute *attr,
++			 char *buf)
++{
++	struct xe_gt *gt = kobj_to_gt(kobj->parent);
++	struct xe_device *xe = gt_to_xe(gt);
++	struct xe_tile *tile = xe_device_get_root_tile(xe);
++	u32 values[86], extra[86];
++	unsigned int fw_ref;
++	ssize_t len = 0;
++	int i, ret = 0;
++
++	guard(mutex)(&vf_lock);
++	guard(xe_pm_runtime)(xe);
++	fw_ref = xe_force_wake_get(gt_to_fw(gt), XE_FORCEWAKE_ALL);
++	if (!xe_force_wake_ref_has_domain(fw_ref, XE_FW_GT)) {
++		ret = -ETIMEDOUT;
++		goto out;
++	}
++	for (i = 0; i < 86; i++) {
++		values[i] = i;
++		extra[i] = 0;
++		ret = xe_pcode_read(tile, PCODE_MBOX(0x5d, 8, 0x13),
++				    &values[i], &extra[i]);
++		if (ret)
++			goto out;
++	}
++	for (i = 0; i < 86; i++)
++		len += sysfs_emit_at(buf, len, "%d 0x%08x 0x%08x\n",
++				    i, values[i], extra[i]);
++out:
++	xe_force_wake_put(gt_to_fw(gt), fw_ref);
++	return ret ? ret : len;
++}
++
++/* Memory-only diagnostic; no mailbox access, no fault reset. */
++static ssize_t failure_curve_show(struct kobject *kobj, struct kobj_attribute *attr,
++                                  char *buf)
++{
++	struct xe_gt *gt = kobj_to_gt(kobj->parent);
++	struct arctune_state *s = state_for(gt_to_tile(gt));
++	ssize_t len;
++	int i;
++	guard(mutex)(&vf_lock);
++	len = sysfs_emit(buf, "saved=%d reason=%s index=%d offset=%d ret=%d count=%d\n",
++		s->failure_saved, s->failure_reason, s->failure_index, s->failure_offset,
++		s->failure_rc, s->failure_count);
++	for (i = 0; i < s->failure_count; i++)
++		len += sysfs_emit_at(buf, len, "%d 0x%08x 0x%08x\n", i,
++				    s->failure_values[i], s->failure_extra[i]);
++	return len;
++}
++
++static struct kobj_attribute attr_vf_raw = __ATTR(vf_raw, 0400, vf_raw_show, NULL);
++/* Reconcile a firmware reset only after proving all points are factory stock.
++ * Memory-only reset: no voltage writes, no fault clearing, no new baseline.
++ */
++static ssize_t resume_rearm_store(struct kobject *kobj, struct kobj_attribute *attr,
++                                  const char *buf, size_t count)
++{
++ struct xe_gt *gt = kobj_to_gt(kobj->parent);
++ struct xe_device *xe = gt_to_xe(gt);
++ struct xe_tile *tile = xe_device_get_root_tile(xe);
++ struct arctune_state *s = state_for(tile);
++ unsigned int fw_ref;
++ int value, ret;
++ if (kstrtoint(buf, 10, &value) || value != 1)
++  return -EINVAL;
++ guard(mutex)(&vf_lock);
++ if (s->faulted)
++  return -EIO;
++ guard(xe_pm_runtime)(xe);
++ fw_ref = xe_force_wake_get(gt_to_fw(gt), XE_FORCEWAKE_ALL);
++ if (!xe_force_wake_ref_has_domain(fw_ref, XE_FW_GT)) {
++  ret = -ETIMEDOUT;
++  goto out;
++ }
++ ret = verify_curve(tile, 0);
++ if (!ret) {
++  s->requested_offset = 0;
++  s->session_attempted = false;
++  s->session_ready = false;
++  dev_info(xe->drm.dev, "ArcTune factory curve verified; session rearmed after reset\n");
++ }
++out:
++ xe_force_wake_put(gt_to_fw(gt), fw_ref);
++ return ret ? ret : (ssize_t)count;
++}
++
++static struct kobj_attribute attr_enroll = __ATTR(enroll, 0200, NULL, enroll_store);
++static struct kobj_attribute attr_resume_rearm = __ATTR(resume_rearm, 0200, NULL, resume_rearm_store);
++static struct kobj_attribute attr_offset_mv = __ATTR(offset_mv, 0600, offset_mv_show, offset_mv_store);
++static struct kobj_attribute attr_session_test = __ATTR(session_test, 0600, session_test_show, session_test_store);
++static struct kobj_attribute attr_failure_curve = __ATTR(failure_curve, 0400, failure_curve_show, NULL);
++static struct attribute *probe_attrs[] = { &attr_enroll.attr, &attr_resume_rearm.attr, &attr_vf_raw.attr, &attr_offset_mv.attr, &attr_session_test.attr, &attr_failure_curve.attr, NULL };
++static const struct attribute_group probe_group = { .attrs = probe_attrs };
++
++static void probe_fini(void *arg)
++{
++	struct kobject *kobj = arg;
++	sysfs_remove_group(kobj, &probe_group);
++	kobject_put(kobj);
++}
++
++int xe_arctune_init(struct xe_gt *gt)
++{
++	struct xe_device *xe = gt_to_xe(gt);
++	struct pci_dev *pdev = to_pci_dev(xe->drm.dev);
++	struct kobject *kobj;
++	int ret;
++
++	if (xe->info.skip_pcode || gt != xe_device_get_root_tile(xe)->primary_gt)
++		return 0;
++	if (pdev->vendor != 0x8086 || pdev->device != 0xe223)
++  return 0;
++ gt->arctune = devm_kzalloc(xe->drm.dev, sizeof(*gt->arctune), GFP_KERNEL);
++ if (!gt->arctune)
++  return -ENOMEM;
++ gt->arctune->failure_reason = "none";
++ kobj = kobject_create_and_add("arctune", gt->sysfs);
++	if (!kobj)
++		return -ENOMEM;
++	ret = sysfs_create_group(kobj, &probe_group);
++	if (ret) {
++		kobject_put(kobj);
++		return ret;
++	}
++	return devm_add_action_or_reset(xe->drm.dev, probe_fini, kobj);
++}

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ArcTune
+Exec=/usr/bin/arctune
+Icon=io.github.arctune.ArcTune
+Categories=System;Monitor;
+Keywords=Intel;GPU;Power;Voltage;
+Terminal=false

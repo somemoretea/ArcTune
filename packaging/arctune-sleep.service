@@ -1,0 +1,11 @@
+[Unit]
+Description=Notify ArcTune on wake
+Before=sleep.target
+StopWhenUnneeded=yes
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/usr/bin/touch /run/arctune/wake
+[Install]
+WantedBy=sleep.target

@@ -1,0 +1,22 @@
+[Unit]
+Description=ArcTune GPU controller
+After=local-fs.target systemd-udev-trigger.service
+Before=display-manager.service docker.service
+[Service]
+Type=simple
+WorkingDirectory=/usr/lib/arctune
+ExecStart=/usr/bin/python3 -BEs -m arctune.service
+RuntimeDirectory=arctune
+StateDirectory=arctune
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/sys /run/arctune /var/lib/arctune
+RestrictAddressFamilies=AF_UNIX
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+[Install]
+WantedBy=multi-user.target
