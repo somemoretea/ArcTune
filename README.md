@@ -9,19 +9,19 @@
 
 **[Download for Debian and Ubuntu](https://github.com/somemoretea/ArcTune/releases/latest)** · [Setup](docs/development.md) · [Benchmarks](docs/benchmarks.md) · [Recovery](docs/recovery.md)
 
-## Why undervolt?
+<a name="why-undervolt"></a>
 
-A power cap limits how many watts the GPU can draw. Lowering voltage can help it sustain higher clocks within that limit.
+## Performance on our Arc Pro B70
 
-**−30 mV improved prompt throughput by 1.5–4.3% at the same power limits** on one Arc Pro B70 running Qwen3.8-27B at 32K context. The largest gain was at 180 W.
+**At the same 180 W cap, −30 mV raised the average prompt clock by 100 MHz and processed the prompt 4.3% faster.** Both settings averaged 180.4 W.
 
-| Power limit | Prompt clock, stock → −30 mV | Time to first token, stock → −30 mV | Decode tok/s, stock → −30 mV |
-|---:|---:|---:|---:|
-| 275 W | 2496 → 2556 MHz | 11.99 → 11.81 s | 68.56 → 83.43 |
-| 230 W | 2249 → 2322 MHz | 12.91 → 12.61 s | 77.88 → 86.40 |
-| 180 W | 1821 → 1921 MHz | 15.19 → 14.56 s | 73.51 → 76.90 |
+| Power limit at −30 mV | Prompt rate (gain over stock voltage) | First token | Decode rate | Total time | Board energy |
+|---|---:|---:|---:|---:|---:|
+| 275 W (factory limit) | 2,687 tok/s (+1.5%) | 11.81 s | 83.4 tok/s | 24.14 s | 1.84 Wh |
+| 230 W | 2,518 tok/s (+2.4%) | 12.61 s | 86.4 tok/s | 24.45 s | 1.56 Wh |
+| 180 W | 2,180 tok/s (+4.3%) | 14.56 s | 76.9 tok/s | 27.86 s | 1.40 Wh |
 
-Two runs per setting. 275 W is the factory limit. Speculative decoding makes decode rates more variable. [Full results, energy and per-run data](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
+Measured on GPU 2 with Qwen3.8-27B EXL3 4-bit, 31,744 input tokens and 1,024 output tokens. Each row averages two runs. Speculative token acceptance varied, which affects decode speed. [Stock-voltage comparisons and per-run data](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
 
 ## What held up in daily use
 
