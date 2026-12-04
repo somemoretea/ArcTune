@@ -156,3 +156,71 @@ class Recording:
             measured_seconds=round(covered, 2),
         )
         return result
+
+
+class LiveStats:
+    """Running measurements since the last reset, with no retained sample buffer."""
+
+    def __init__(self):
+        self.measurements = {}
+        self.previous = None
+        self.joules = 0.0
+        self.covered = 0.0
+
+    def add(self, now, sample):
+        for key in ("power", "clock", "core", "memory", "fan"):
+            value = sample.get(key)
+            if value is None:
+                continue
+            count, total, low, high = self.measurements.get(key, (0, 0, value, value))
+            self.measurements[key] = (
+                count + 1,
+                total + value,
+                min(low, value),
+                max(high, value),
+            )
+        if self.previous is not None and sample.get("power") is not None:
+            elapsed = now - self.previous
+            if 0 < elapsed < 5:
+                # Sensors.sample() reports interval-average power.
+                self.joules += elapsed * sample["power"]
+                self.covered += elapsed
+        self.previous = now
+
+    def values(self, key):
+        if key not in self.measurements:
+            return (None, None, None)
+        count, total, low, high = self.measurements[key]
+        return low, total / count, high
+
+    @property
+    def energy_wh(self):
+        return self.joules / 3600 if self.covered else None
+
+
+def combined_sample(samples):
+    """Report combined board power only when every board contributed."""
+    powers = [sample.get("power") for sample in samples]
+    result = {"power": sum(powers) if powers and None not in powers else None}
+    for key in ("core", "memory"):
+        result[key] = max(
+            (sample[key] for sample in samples if sample.get(key) is not None),
+            default=None,
+        )
+    return result
+
+
+def session_efficiency(session):
+    """Count tokens per measured Wh when the recording covers the timed interval."""
+    stats = session["summary"]
+    count = session.get("generated_tokens")
+    energy = stats.get("energy_wh")
+    if (
+        type(count) is int
+        and count > 0
+        and energy
+        and energy > 0
+        and stats.get("measured_seconds", 0) >= stats["seconds"] - 0.02
+    ):
+        return count / energy
+    return None

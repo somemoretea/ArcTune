@@ -18,7 +18,17 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import VERSION, updates, driver as driver_setup
-from .core import Recording, Sensors, Settings, atomic, curve, discover
+from .core import (
+    LiveStats,
+    Recording,
+    Sensors,
+    Settings,
+    atomic,
+    combined_sample,
+    curve,
+    discover,
+    session_efficiency,
+)
 from .service import request
 from .setup import KERNEL, next_step
 
@@ -95,6 +105,10 @@ def fmt(v, unit=""):
     return "—" if v is None else f"{v:,.0f}{unit}".replace("-", "−")
 
 
+def precise(value, unit=""):
+    return "—" if value is None else f"{value:,.2f}{unit}"
+
+
 def graph(lines, height=134):
     area = Gtk.DrawingArea(content_height=height, hexpand=True)
 
@@ -164,6 +178,8 @@ class Device:
         self.path = path
         self.history = deque(maxlen=120)
         self.recording = None
+        self.stats = LiveStats()
+        self.restore_notice = None
         self.draft = None
         self.advanced = False
         self.error = ""
@@ -172,7 +188,9 @@ class Device:
         self.remote = True
         if self.remote:
             self.refresh()
-        self.history.append(self.sensors.sample())
+        sample = self.sensors.sample()
+        self.history.append(sample)
+        self.stats.add(time.monotonic(), sample)
 
     def refresh(self):
         try:
@@ -185,6 +203,12 @@ class Device:
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.control = None
             self.error = str(exc)
+        try:
+            self.restore_notice = request(self.path.name, "restore_status").get(
+                "notice"
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            self.restore_notice = None
 
 
 class Window(Adw.ApplicationWindow):
@@ -204,6 +228,10 @@ class Window(Adw.ApplicationWindow):
         self.driver_status = ""
         self.driver_working = False
         self.tick_count = 0
+        self.combined_stats = LiveStats()
+        self.combined_recording = None
+        self.comparison = (None, None)
+        self.seen_notices = set()
         self.profiles_path = DATA / "profiles.json"
         self.profiles = (
             json.loads(self.profiles_path.read_text())
@@ -264,7 +292,8 @@ class Window(Adw.ApplicationWindow):
         self.body = pad(box(True, 16), 26)
         self.scroll.set_child(self.body)
         shell.append(self.scroll)
-        self.set_content(root)
+        self.toasts = Adw.ToastOverlay(child=root)
+        self.set_content(self.toasts)
         self.installed_update = False
         resume = driver_setup.PENDING.exists() or (
             (driver_setup.STATE / "managed").is_file()
@@ -280,10 +309,15 @@ class Window(Adw.ApplicationWindow):
         self.connect("close-request", self.close_window)
         self.check_updates("local")
         self.update_timer = GLib.timeout_add_seconds(300, self.poll_releases)
+        self.notify_restore_failures()
 
     def close_window(self, *_):
         if self.setup_busy:
             self.message("Wait for setup to finish before closing ArcTune.")
+            return True
+        if self.combined_recording or any(d.recording for d in self.cards):
+            self.go("Sessions")
+            self.message("Stop and save the active recordings before closing ArcTune.")
             return True
         GLib.source_remove(self.timer)
         GLib.source_remove(self.update_timer)
@@ -323,7 +357,7 @@ class Window(Adw.ApplicationWindow):
             self.updates_page()
             self.update()
             return
-        if not self.cards:
+        if not self.cards and self.page not in ("Profiles", "Sessions"):
             if self.page == "Hardware":
                 self.driver_panel()
                 self.body.append(self.setup_links())
@@ -338,6 +372,20 @@ class Window(Adw.ApplicationWindow):
         self.notice.set_text(text)
         self.notice.set_visible(bool(text))
 
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text))
+
+    def notify_restore_failures(self):
+        for index, d in enumerate(self.cards, 1):
+            notice = d.restore_notice
+            if notice and notice["id"] not in self.seen_notices:
+                self.seen_notices.add(notice["id"])
+                title = f"GPU {index} · {notice['title']}"
+                self.toast(title)
+                notification = Gio.Notification.new(title)
+                notification.set_body(notice["detail"])
+                self.get_application().send_notification(notice["id"], notification)
+
     def update(self):
         for fn in self.updates:
             fn()
@@ -345,8 +393,9 @@ class Window(Adw.ApplicationWindow):
     def tick(self):
         self.tick_count += 1
         redraw = False
+        now = time.monotonic()
         for d in self.cards:
-            now = time.monotonic()
+            previous_notice = d.restore_notice
             old = (d.control.current, bool(d.control.trial)) if d.control else None
             if d.remote and (
                 self.tick_count % (30 if d.control else 5) == 0
@@ -357,10 +406,18 @@ class Window(Adw.ApplicationWindow):
             if old != new:
                 d.draft = None
                 redraw = True
+            if d.restore_notice != previous_notice:
+                redraw = True
             data = d.sensors.sample()
             d.history.append(data)
+            d.stats.add(now, data)
             if d.recording:
                 d.recording.samples.append((now, data))
+        combined = combined_sample([d.history[-1] for d in self.cards])
+        self.combined_stats.add(now, combined)
+        if self.combined_recording:
+            self.combined_recording.samples.append((now, combined))
+        self.notify_restore_failures()
         if redraw:
             self.render()
         else:
@@ -369,11 +426,24 @@ class Window(Adw.ApplicationWindow):
 
     def overview(self):
         total = label("", "big")
-        self.body.append(row(label("Combined board power", "muted", True), total))
+        energy = label("", "muted")
+        self.body.append(
+            row(
+                label("Combined board power", "muted", True),
+                total,
+                energy,
+                button(
+                    "Reset stats",
+                    "Reset live readings and energy for all GPUs",
+                    self.reset_stats,
+                ),
+            )
+        )
 
         def combined():
             powers = [d.history[-1].get("power") for d in self.cards]
             total.set_text(fmt(sum(powers) if None not in powers else None, " W"))
+            energy.set_text(precise(self.combined_stats.energy_wh, " Wh"))
 
         self.updates.append(combined)
         for i, d in enumerate(self.cards):
@@ -405,6 +475,32 @@ class Window(Adw.ApplicationWindow):
                     )
                 )
             p.append(metrics)
+            stats = Gtk.Expander(label="Statistics")
+            grid = box(True, 8)
+            stats.set_child(grid)
+            grid.append(label("Minimum / average / maximum", "muted"))
+            for name, key, unit in [
+                ("Power", "power", " W"),
+                ("GPU", "core", " °C"),
+                ("Memory", "memory", " °C"),
+                ("Clock", "clock", " MHz"),
+                ("Fan", "fan", " RPM"),
+            ]:
+                values = label("")
+                grid.append(row(label(name, grow=True), values))
+                self.updates.append(
+                    lambda v=values, c=d, k=key, u=unit: v.set_text(
+                        " / ".join(fmt(x, u) for x in c.stats.values(k))
+                    )
+                )
+            board_energy = label("")
+            grid.append(row(label("Board energy", grow=True), board_energy))
+            self.updates.append(
+                lambda w=board_energy, c=d: w.set_text(
+                    precise(c.stats.energy_wh, " Wh")
+                )
+            )
+            p.append(stats)
             detail = label("", "muted", True)
 
             def refresh(c=d, w=detail):
@@ -465,6 +561,13 @@ class Window(Adw.ApplicationWindow):
             legend.append(text)
         p.append(legend)
 
+    def reset_stats(self):
+        for d in self.cards:
+            d.stats = LiveStats()
+        self.combined_stats = LiveStats()
+        self.update()
+        self.toast("Statistics reset")
+
     def tuning(self):
         d = self.card
         c = d.control
@@ -515,6 +618,7 @@ class Window(Adw.ApplicationWindow):
                 )
             )
             return
+        self.profile_controls(p)
         self.syncing = True
         self.advanced = Gtk.Switch(
             active=d.advanced or draft.offset < -50, valign=Gtk.Align.CENTER
@@ -625,7 +729,6 @@ class Window(Adw.ApplicationWindow):
                     "Stage the original limits and disable automatic restore",
                     lambda: self.stage(c.factory),
                 ),
-                button("Save profile", "Name the current draft", self.save_profile),
             )
         )
         for spin in (self.offset, self.power, self.low, self.high):
@@ -687,6 +790,9 @@ class Window(Adw.ApplicationWindow):
         except ValueError as exc:
             self.pending.set_text(str(exc))
             changed = False
+        if d.recording or self.combined_recording:
+            self.pending.set_text("Recording in progress")
+            changed = False
         self.test.set_sensitive(changed)
         self.apply_button.set_sensitive(changed)
         self.chart.queue_draw()
@@ -708,6 +814,8 @@ class Window(Adw.ApplicationWindow):
             self.message(str(exc))
 
     def apply(self, trial):
+        if self.card.recording or self.combined_recording:
+            return
         self.operation(
             lambda: self.card.control.apply(
                 self.values(), self.advanced.get_active(), trial
@@ -717,151 +825,410 @@ class Window(Adw.ApplicationWindow):
     def finish(self, keep):
         self.operation(lambda: self.card.control.finish(keep))
 
-    def save_profile(self):
-        value = self.values()
+    def profile_controls(self, panel):
+        names = sorted(self.profiles, key=str.casefold)
+        picker = Gtk.DropDown.new_from_strings(names or ["No saved profiles"])
+        picker.set_sensitive(bool(names))
+        load = button(
+            "Load",
+            "Review the profile for this GPU. Apply or Test to change the card.",
+            lambda: self.load_profile(names[picker.get_selected()]),
+        )
+        load.set_sensitive(bool(names))
+        panel.append(
+            row(
+                label("Profile", "muted", True),
+                picker,
+                load,
+                button(
+                    "Save profile",
+                    "Save the values shown for this GPU",
+                    lambda: self.save_profile(self.values()),
+                ),
+            )
+        )
+
+    def save_profile(self, value):
         try:
-            value.validate(self.card.control.factory, self.advanced.get_active())
+            value.validate(
+                self.card.control.factory,
+                self.advanced.get_active() if self.page == "Tuning" else True,
+            )
         except ValueError as exc:
             self.message(str(exc))
             return
-        dialog = Gtk.Dialog(title="Save profile", transient_for=self, modal=True)
-        entry = Gtk.Entry(placeholder_text="Profile name", max_length=40)
-        dialog.get_content_area().append(pad(entry, 18))
-        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Save", Gtk.ResponseType.OK)
+        dialog = Adw.MessageDialog(
+            transient_for=self, modal=True, heading="Save profile"
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("save", "Save")
+        dialog.set_close_response("cancel")
+        dialog.set_default_response("save")
+        dialog.set_response_enabled("save", False)
+        entry = Gtk.Entry(
+            placeholder_text="Profile name", max_length=40, activates_default=True
+        )
+        dialog.set_extra_child(entry)
+        entry.connect(
+            "changed",
+            lambda field: dialog.set_response_enabled(
+                "save", bool(field.get_text().strip())
+            ),
+        )
 
         def done(_, response):
+            if response != "save":
+                return
             name = entry.get_text().strip()
-            if response == Gtk.ResponseType.OK and name:
-                if name in self.profiles:
-                    self.message("Choose a unique name")
-                else:
-                    self.profiles[name] = asdict(value)
-                    atomic(self.profiles_path, self.profiles)
-                    self.go("Profiles")
-            dialog.close()
+            stored = dict(self.profiles, **{name: asdict(value)})
+
+            def write():
+                try:
+                    atomic(self.profiles_path, stored)
+                except OSError as exc:
+                    self.message(str(exc))
+                    return
+                self.profiles = stored
+                self.render()
+                self.toast("Profile saved")
+
+            if name in self.profiles:
+                self.confirm_action("Replace profile?", name, "Replace", write)
+            else:
+                write()
 
         dialog.connect("response", done)
         dialog.present()
 
+    def load_profile(self, name):
+        control = self.card.control
+        if not control or control.trial:
+            self.message("Select an available GPU to load this profile.")
+            return
+        try:
+            value = Settings(**self.profiles[name])
+            value.validate(control.factory, True)
+        except (TypeError, ValueError, KeyError) as exc:
+            self.message(str(exc))
+            return
+        self.stage(value)
+        self.toast(f"{name} loaded for review")
+
     def profile_page(self):
-        if not self.profiles:
-            self.panel().append(label("No saved profiles", "muted"))
-        for name, data in self.profiles.items():
-            value = Settings(**data)
-            p = self.panel(name)
-            use = button(
-                "Load", "Stage on the selected GPU", lambda v=value: self.stage(v)
-            )
-            use.set_sensitive(
-                bool(
-                    self.card.control
-                    and not self.card.control.trial
-                    and value.watts <= self.card.control.factory.watts
-                    and value.high <= self.card.control.factory.high
+        control = self.card.control if self.cards else None
+        if control and not control.trial:
+            self.body.append(
+                row(
+                    button(
+                        "Save current settings",
+                        "Save the applied settings for this GPU",
+                        lambda: self.save_profile(control.current),
+                    )
                 )
             )
-            p.append(
+        if not self.profiles:
+            self.panel().append(label("No saved profiles", "muted"))
+        for name, data in sorted(
+            self.profiles.items(), key=lambda item: item[0].casefold()
+        ):
+            panel = self.panel(name)
+            try:
+                value = Settings(**data)
+                limits = f"{value.offset} mV  /  {value.watts} W  ·  {value.low}–{value.high} MHz"
+            except TypeError:
+                panel.append(label("Invalid saved profile", "muted"))
+                continue
+            load = button(
+                "Load",
+                "Review on the selected GPU",
+                lambda n=name: self.load_profile(n),
+            )
+            load.set_sensitive(bool(control and not control.trial))
+            panel.append(
                 row(
-                    label(
-                        fmt(value.offset, " mV") + "   /   " + fmt(value.watts, " W"),
-                        grow=True,
-                    ),
-                    use,
+                    label(limits.replace("-", "−"), grow=True),
+                    load,
                     button(
                         "Delete",
                         "Remove this named profile",
-                        lambda n=name: self.delete(n),
+                        lambda n=name: self.confirm_action(
+                            "Delete profile?", n, "Delete", lambda: self.delete(n)
+                        ),
                     ),
                 )
             )
 
     def delete(self, name):
-        del self.profiles[name]
-        atomic(self.profiles_path, self.profiles)
+        stored = dict(self.profiles)
+        del stored[name]
+        try:
+            atomic(self.profiles_path, stored)
+        except OSError as exc:
+            self.message(str(exc))
+            return
+        self.profiles = stored
         self.render()
 
     def sessions(self):
-        d = self.card
-        p = self.panel(d.name)
-        duration = label("", "big", True)
-        if d.recording:
-            self.updates.append(
-                lambda: duration.set_text(f"{len(d.recording.samples)} samples")
+        if self.cards:
+            d = self.card
+            self.recording_panel(
+                f"GPU {self.index + 1} · {d.name}", d.recording, self.record
             )
-        else:
-            duration.set_text("Idle")
+            if len(self.cards) > 1:
+                self.recording_panel(
+                    "All GPUs",
+                    self.combined_recording,
+                    lambda: self.record(combined=True),
+                )
+        saved = {}
+        invalid = 0
+        for path in sorted(DATA.glob("live-session-*.json"), reverse=True):
+            try:
+                result = json.loads(path.read_text())
+                if not isinstance(result["label"], str) or not isinstance(
+                    result["summary"]["seconds"], (int, float)
+                ):
+                    raise ValueError("Invalid session")
+            except (OSError, ValueError, TypeError, KeyError):
+                invalid += 1
+                continue
+            saved[path] = result
+        if invalid:
+            self.body.append(label(f"{invalid} unreadable recording(s)", "muted"))
+        if len(saved) >= 2:
+            self.session_comparison(saved)
+        if not saved:
+            self.panel().append(label("No saved sessions", "muted"))
+        for path, result in list(saved.items())[:12]:
+            stats = result["summary"]
+            p = self.panel(self.session_name(result))
+            summary = (
+                f"{stats['seconds']:.1f} s   ·   "
+                + fmt(stats.get("power", {}).get("mean"), " W")
+                + "   ·   "
+                + precise(stats.get("energy_wh"), " Wh")
+            )
+            efficiency = session_efficiency(result)
+            if efficiency is not None:
+                summary += "   ·   " + fmt(efficiency, " tok/Wh")
+            p.append(label(summary))
+            count = result.get("generated_tokens")
+            p.append(
+                row(
+                    button(
+                        f"{count:,} tokens"
+                        if type(count) is int and count > 0
+                        else "Set token count",
+                        "Use the generated tokens from this recording to calculate tokens per Wh.",
+                        lambda r=result, f=path: self.set_token_count(f, r),
+                    ),
+                    button(
+                        "Export",
+                        "Choose where to save this recording",
+                        lambda r=result: self.export(r),
+                    ),
+                )
+            )
+
+    def recording_panel(self, title, recording, callback):
+        p = self.panel(title)
+        duration = label("Ready", "muted", True)
+        if recording:
+            self.updates.append(
+                lambda: duration.set_text(
+                    f"{time.monotonic() - recording.start:.0f} s recording"
+                )
+            )
         p.append(
             row(
                 duration,
                 button(
-                    "Stop & save" if d.recording else "Record",
-                    "Measure this GPU while your workload runs",
-                    self.record,
+                    "Stop & save" if recording else "Record",
+                    "Measure board energy and sensors during a workload",
+                    callback,
                 ),
             )
         )
-        files = sorted(
-            DATA.glob("live-session-*.json"),
-            reverse=True,
+
+    def session_name(self, result):
+        title = result["label"]
+        settings = result.get("settings_at_start")
+        if settings:
+            title += f"  ·  {settings['offset']} mV / {settings['watts']} W"
+        return title.replace("-", "−")
+
+    def session_comparison(self, saved):
+        panel = self.panel("Compare sessions")
+        paths = list(saved)
+        names = [self.session_name(saved[path]) for path in paths]
+        selectors = [Gtk.DropDown.new_from_strings(names) for _ in range(2)]
+        for i, (title, selector) in enumerate(
+            zip(("Baseline", "Comparison"), selectors)
+        ):
+            selected = self.comparison[i]
+            selector.set_selected(paths.index(selected) if selected in paths else 1 - i)
+            panel.append(row(label(title, grow=True), selector))
+        result = box(True, 8)
+        panel.append(result)
+
+        def refresh(*_):
+            clear(result)
+            first, second = (paths[item.get_selected()] for item in selectors)
+            self.comparison = (first, second)
+            if first == second:
+                result.append(label("Choose two different sessions.", "muted"))
+                return
+            a, b = saved[first], saved[second]
+            if a.get("scope", "single") != b.get("scope", "single"):
+                result.append(
+                    label("Choose recordings with the same GPU scope.", "muted")
+                )
+                return
+            grid = Gtk.Grid(column_spacing=18, row_spacing=8)
+            result.append(grid)
+            for i, name in enumerate(("Metric", "Baseline", "Comparison", "Change")):
+                grid.attach(label(name, "muted", grow=i == 0), i, 0, 1, 1)
+            left, right = a["summary"], b["summary"]
+            fields = [
+                ("Recorded time", " s", left["seconds"], right["seconds"]),
+                (
+                    "Average power",
+                    " W",
+                    left.get("power", {}).get("mean"),
+                    right.get("power", {}).get("mean"),
+                ),
+                ("Board energy", " Wh", left.get("energy_wh"), right.get("energy_wh")),
+                (
+                    "Average clock",
+                    " MHz",
+                    left.get("clock", {}).get("mean"),
+                    right.get("clock", {}).get("mean"),
+                ),
+                (
+                    "Peak GPU temperature",
+                    " °C",
+                    left.get("core", {}).get("peak"),
+                    right.get("core", {}).get("peak"),
+                ),
+                (
+                    "Peak memory temperature",
+                    " °C",
+                    left.get("memory", {}).get("peak"),
+                    right.get("memory", {}).get("peak"),
+                ),
+                ("Efficiency", " tok/Wh", session_efficiency(a), session_efficiency(b)),
+            ]
+            for i, (name, unit, x, y) in enumerate(fields, 1):
+                change = (
+                    "—"
+                    if x is None or y is None
+                    else f"{y - x:+,.2f}{unit}".replace("-", "−")
+                )
+                for j, text in enumerate(
+                    (name, precise(x, unit), precise(y, unit), change)
+                ):
+                    grid.attach(label(text, grow=j == 0), j, i, 1, 1)
+            if any(
+                stats.get("measured_seconds", 0) < stats["seconds"] - 0.02
+                for stats in (left, right)
+            ):
+                result.append(
+                    label("Energy covers part of one or both sessions.", "muted")
+                )
+
+        for selector in selectors:
+            selector.connect("notify::selected", refresh)
+        refresh()
+
+    def set_token_count(self, path, result):
+        dialog = Adw.MessageDialog(
+            transient_for=self, modal=True, heading="Generated tokens"
         )
-        for path in files[:12]:
-            result = json.loads(path.read_text())
-            stats = result["summary"]
-            p = self.panel(result["label"])
-            settings = result.get("settings_at_start")
-            if settings:
-                p.append(
-                    label(
-                        fmt(settings["offset"], " mV")
-                        + "   /   "
-                        + fmt(settings["watts"], " W"),
-                        "muted",
+        entry = Gtk.Entry(
+            placeholder_text="Token count",
+            input_purpose=Gtk.InputPurpose.DIGITS,
+            max_length=12,
+            activates_default=True,
+        )
+        entry.set_text(str(result.get("generated_tokens") or ""))
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("save", "Save")
+        dialog.set_close_response("cancel")
+        dialog.set_default_response("save")
+
+        def valid():
+            text = entry.get_text()
+            return not text or (text.isascii() and text.isdecimal() and int(text) > 0)
+
+        def done(_, response):
+            if response == "save" and valid():
+                try:
+                    atomic(
+                        path,
+                        dict(
+                            result,
+                            generated_tokens=int(entry.get_text())
+                            if entry.get_text()
+                            else None,
+                        ),
                     )
-                )
+                except OSError as exc:
+                    self.message(str(exc))
+                    return
+                self.render()
 
-            def mean(k, stats=stats):
-                return stats.get(k, {}).get("mean")
+        entry.connect(
+            "changed", lambda *_: dialog.set_response_enabled("save", valid())
+        )
+        dialog.connect("response", done)
+        dialog.present()
 
-            p.append(
-                label(
-                    f"{stats['seconds']:.1f} s     "
-                    + fmt(mean("power"), " W")
-                    + "     "
-                    + fmt(mean("clock"), " MHz")
-                    + "     "
-                    + fmt(mean("core"), " °C")
-                    + "     "
-                    + str(stats["energy_wh"] if stats["energy_wh"] is not None else "—")
-                    + " Wh"
-                )
-            )
-            p.append(
-                button(
-                    "Export",
-                    "Choose where to save this recording",
-                    lambda r=result: self.export(r),
-                )
-            )
-
-    def record(self):
+    def record(self, combined=False):
         d = self.card
-        if d.recording:
-            r = d.recording
-            result = {
-                "label": time.strftime("%d %b  %H:%M") + f"   ·   GPU {self.index + 1}",
-                "summary": r.summary(),
-                "settings_at_start": r.settings,
-                "samples": [(round(t - r.start, 3), values) for t, values in r.samples],
-            }
-            atomic(
-                DATA / f"live-session-{time.time_ns()}.json",
-                result,
+        recording = self.combined_recording if combined else d.recording
+        if recording is None:
+            if any(
+                c.control and c.control.trial for c in (self.cards if combined else [d])
+            ):
+                self.message("Finish the tuning trial before recording.")
+                return
+            recording = Recording()
+            recording.settings = (
+                asdict(d.control.current) if not combined and d.control else None
             )
-            d.recording = None
+            if combined:
+                self.combined_recording = recording
+            else:
+                d.recording = recording
         else:
-            d.recording = Recording()
-            d.recording.settings = asdict(d.control.current) if d.control else None
+            title = "All GPUs" if combined else f"GPU {self.index + 1}"
+            result = {
+                "label": time.strftime("%d %b  %H:%M:%S") + f"   ·   {title}",
+                "scope": "combined" if combined else "single",
+                "summary": recording.summary(),
+                "settings_at_start": recording.settings,
+                "samples": [
+                    (round(t - recording.start, 3), values)
+                    for t, values in recording.samples
+                ],
+            }
+            if combined:
+                result["gpu_settings_at_start"] = recording.gpu_settings
+            try:
+                atomic(DATA / f"live-session-{time.time_ns()}.json", result)
+            except OSError as exc:
+                self.message(str(exc))
+                return
+            if combined:
+                self.combined_recording = None
+            else:
+                d.recording = None
+        if combined and self.combined_recording:
+            recording.gpu_settings = [
+                asdict(c.control.current) if c.control else None for c in self.cards
+            ]
         self.render()
 
     def export(self, data):
@@ -947,7 +1314,9 @@ class Window(Adw.ApplicationWindow):
         panel.append(actions)
 
     def testing(self):
-        return any(d.recording or (d.control and d.control.trial) for d in self.cards)
+        return bool(self.combined_recording) or any(
+            d.recording or (d.control and d.control.trial) for d in self.cards
+        )
 
     def toggle_daily(self, switch, *_):
         atomic(updates.CONFIG, {"daily": switch.get_active()})
@@ -1020,6 +1389,12 @@ class Window(Adw.ApplicationWindow):
             ("Controller", "Connected" if d.control else "Disconnected"),
         ]:
             p.append(row(label(title, grow=True), label(value, "muted")))
+        if d.restore_notice:
+            msg = label(
+                f"{d.restore_notice['title']} · {d.restore_notice['detail']}", "error"
+            )
+            msg.set_wrap(True)
+            p.append(msg)
         if d.control:
             return
         step = next_step(d.path.name)
@@ -1288,27 +1663,39 @@ class Window(Adw.ApplicationWindow):
             self.setup_panel(p, d)
         self.body.append(self.setup_links())
         self.body.append(
-            button(
-                "Export compatibility report",
-                "Includes GPU family, available readings and control status",
-                lambda: self.export(
-                    {
-                        "version": VERSION,
-                        "kernel": os.uname().release.split("-")[0],
-                        "devices": [
-                            {
-                                "model": d.name,
-                                "metrics": [
-                                    k for k, v in d.history[-1].items() if v is not None
-                                ],
-                                "tuning": bool(d.control),
-                            }
-                            for d in self.cards
-                        ],
-                    }
+            row(
+                button(
+                    "Copy report",
+                    "Copy GPU models, readings and tuning availability",
+                    self.copy_compatibility,
+                ),
+                button(
+                    "Export report",
+                    "Save a compatibility report",
+                    lambda: self.export(self.compatibility_report()),
                 ),
             )
         )
+
+    def compatibility_report(self):
+        return {
+            "version": VERSION,
+            "kernel": os.uname().release.split("-")[0],
+            "devices": [
+                {
+                    "model": d.name,
+                    "metrics": [
+                        key for key, value in d.history[-1].items() if value is not None
+                    ],
+                    "tuning": bool(d.control),
+                }
+                for d in self.cards
+            ],
+        }
+
+    def copy_compatibility(self):
+        self.get_clipboard().set(json.dumps(self.compatibility_report(), indent=2))
+        self.toast("Compatibility report copied")
 
 
 def color(i):

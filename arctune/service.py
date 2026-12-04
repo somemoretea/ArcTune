@@ -58,6 +58,7 @@ class Board:
         )
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
         self.trial = None
+        self.restore_notice = None
 
     def raw(self):
         rows = [
@@ -218,7 +219,16 @@ class Board:
         self.state["blocked"] = True
         self.save()
 
+    def report_restore(self, title, detail):
+        self.restore_notice = {
+            "id": f"arctune-restore-{time.time_ns()}",
+            "title": title,
+            "detail": detail,
+        }
+
     def dispatch(self, action, data):
+        if action == "restore_status":
+            return {"notice": self.restore_notice}
         self.tick()
         require(self.state, "Enrollment required")
         require(not self.state["blocked"] or self.trial, "Recovery required")
@@ -236,6 +246,7 @@ class Board:
                 self.trial = (time.monotonic() + 60, previous, target)
             else:
                 self.commit(target)
+                self.restore_notice = None
         elif action in ("keep", "revert"):
             self.finish(action == "keep")
         elif action != "status":
@@ -277,9 +288,15 @@ class Server(socketserver.UnixStreamServer):
     def restore(self, event):
         for board in self.boards.values():
             if board.state:
+                attempted = board.state["saved"].get(event) or (event == "wake" and board.trial)
                 try:
                     board.restore(event)
+                    if attempted:
+                        board.restore_notice = None
                 except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+                    if attempted:
+                        title = "Startup restore failed" if event == "boot" else "Wake restore failed"
+                        board.report_restore(title, str(exc))
                     print("Restore failed:", exc, flush=True)
 
 
@@ -329,6 +346,7 @@ def main():
                 board.state["saved"]["boot"] or board.state["saved"]["wake"]
             ):
                 board.disable_restore()
+                board.report_restore("Automatic restore paused", "ArcTune detected an unclean shutdown. See Recovery in Hardware.")
     atomic(marker, True)
 
     def stop(*_):
