@@ -33,6 +33,7 @@ END
 chmod 755 "$dir/usr/bin/arctune"
 install -m644 LICENSE NOTICE.md upstream-license.txt "$dir/usr/share/doc/arctune/"
 install -d "$dir/usr/lib/arctune/docs" "$dir/usr/lib/arctune/kernel"
+install -Dm644 docs/images/setup.png "$dir/usr/lib/arctune/docs/images/setup.png"
 install -m644 docs/development.md docs/recovery.md "$dir/usr/lib/arctune/docs/"
 install -m644 kernel/*.patch "$dir/usr/lib/arctune/kernel/"
 install -m755 kernel/*.sh "$dir/usr/lib/arctune/kernel/"

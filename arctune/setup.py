@@ -2,6 +2,7 @@
 
 import fcntl
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -16,6 +17,23 @@ from arctune.core import atomic, discover
 from arctune.service import Board, ROOT, require
 
 KERNEL = "7.2.6-070206-generic"
+SETUP_STATE = Path("/var/lib/arctune-driver")
+
+
+def hint_path(device):
+    return SETUP_STATE / ("step-" + hashlib.sha256(device.encode()).hexdigest())
+
+
+def next_step(device):
+    # Hints only affect labels. The privileged helper validates every reading.
+    try:
+        phase, boot = hint_path(device).read_text().split()
+        current = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except (OSError, ValueError):
+        return "first"
+    if phase == "reference":
+        return "shutdown" if current == boot else "verify"
+    return "restart" if current == boot else "configured"
 
 
 def snapshot(board):
@@ -101,7 +119,14 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         board = Board(devices[sys.argv[1]])
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        print(provision(board, boot, lambda: authorize(user)))
+        message = provision(board, boot, lambda: authorize(user))
+        SETUP_STATE.mkdir(mode=0o755, exist_ok=True)
+        hint = hint_path(sys.argv[1])
+        hint.write_text(
+            ("configured" if board.path.exists() else "reference") + " " + boot
+        )
+        hint.chmod(0o644)
+        print(message)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,11 @@ headers=/lib/modules/$release/build
 test -r "$headers/Module.symvers" && grep -qx CONFIG_DRM_XE=m "/boot/config-$release" || { echo "Install matching kernel headers and check the Xe module configuration."; exit 1; }
 [[ $(sha256sum "$src" | cut -d' ' -f1) == 039aef84f2b0994aeda3f4fcfc3d02ec9d7a9bbb9020ea264c43f446c860f606 ]] || { echo "Unexpected Linux source checksum."; exit 1; }
 mkdir "$out"
-tar -xf "$src" -C "$out"
+python3 -I - "$src" "$out" <<'PYTHON'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "r|xz") as archive:
+    archive.extractall(sys.argv[2], filter="data")
+PYTHON
 cd "$out/linux-7.2.6"
 patch --batch --fuzz=0 -p1 < "$patchfile"
 cp "/boot/config-$release" .config

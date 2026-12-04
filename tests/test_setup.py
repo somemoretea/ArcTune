@@ -1,9 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from arctune.core import Settings
-from arctune.setup import provision, recover
+from arctune.setup import provision, recover, hint_path, next_step
 import json
 
 
@@ -67,3 +67,17 @@ class Setup(unittest.TestCase):
         self.board.save.assert_called_once()
         self.assertFalse(self.board.state["blocked"])
         self.assertFalse(self.board.state["saved"]["boot"])
+
+    def test_enrollment_guidance_across_boot(self):
+        current = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        with patch("arctune.setup.SETUP_STATE", self.board.path.parent):
+            self.assertEqual(next_step("A"), "first")
+            for phase, boot, expected in [
+                ("reference", current, "shutdown"),
+                ("reference", "earlier", "verify"),
+                ("configured", current, "restart"),
+                ("configured", "earlier", "configured"),
+            ]:
+                hint_path("A").write_text(phase + " " + boot)
+                self.assertEqual(next_step("A"), expected)
+                self.assertEqual(next_step("B"), "first")

@@ -15,7 +15,7 @@
 
 1. Download the `.deb` from the latest release, [verify it](docs/releases.md#installation-and-recovery) and open it with your software installer.
 2. Launch **ArcTune → Hardware** to check available sensors and tuning support.
-3. For undervolting, read [driver setup](docs/development.md) and [recovery](docs/recovery.md) first. Installing the dashboard alone leaves the kernel driver unchanged.
+3. For undervolting, read [setup](docs/development.md) and [recovery](docs/recovery.md), then choose **Hardware → Enable tuning** on a supported system. ArcTune builds the driver and guides you through factory verification. You choose when to power off.
 
 The screenshots and guided setup describe the 1.2 development build. The published 1.1.0 package lacks the setup helpers. To build this checkout, run `./packaging/build-deb.sh`.
 

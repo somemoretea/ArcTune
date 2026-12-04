@@ -88,3 +88,23 @@ class Staging(unittest.TestCase):
         self.image.write_text("newer image")
         self.assertNotEqual(self.invoke("--restore").returncode, 0)
         self.assertEqual(self.image.read_text(), "newer image")
+
+    def test_check_only_never_stages(self):
+        result = self.invoke("--check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(self.image.read_text(), "stock image")
+
+    def test_retry_after_bad_image(self):
+        original = (self.bin / "lsinitrd").read_text()
+        self.tool("lsinitrd", "echo unexpected")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        (self.bin / "lsinitrd").write_text(original)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_secure_boot_stops_early(self):
+        (self.root / "sys/firmware/efi").mkdir(parents=True)
+        self.tool("mokutil", "echo SecureBoot enabled")
+        self.assertNotEqual(self.invoke("--check").returncode, 0)
+        self.assertFalse(self.dest.exists())

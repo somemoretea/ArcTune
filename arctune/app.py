@@ -17,10 +17,10 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from . import VERSION, updates
+from . import VERSION, updates, driver as driver_setup
 from .core import Recording, Sensors, Settings, atomic, curve, discover
 from .service import request
-from .setup import KERNEL
+from .setup import KERNEL, next_step
 
 ASSETS = Path(__file__).resolve().parents[1] / "assets"
 DATA = Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share")) / "arctune"
@@ -201,6 +201,8 @@ class Window(Adw.ApplicationWindow):
         self.metric = "power"
         self.setup_busy = False
         self.setup_messages = {}
+        self.driver_status = ""
+        self.driver_working = False
         self.tick_count = 0
         self.profiles_path = DATA / "profiles.json"
         self.profiles = (
@@ -263,15 +265,26 @@ class Window(Adw.ApplicationWindow):
         self.scroll.set_child(self.body)
         shell.append(self.scroll)
         self.set_content(root)
-        self.nav["Overview"].set_active(True)
-        self.render()
+        self.installed_update = False
+        resume = driver_setup.PENDING.exists() or (
+            (driver_setup.STATE / "managed").is_file()
+            and any(
+                d.name == "Arc Pro B70"
+                and not d.control
+                and next_step(d.path.name) != "configured"
+                for d in self.cards
+            )
+        )
+        self.go("Hardware" if resume else "Overview")
         self.timer = GLib.timeout_add_seconds(1, self.tick)
         self.connect("close-request", self.close_window)
-        self.installed_update = False
         self.check_updates("local")
         self.update_timer = GLib.timeout_add_seconds(300, self.poll_releases)
 
     def close_window(self, *_):
+        if self.setup_busy:
+            self.message("Wait for setup to finish before closing ArcTune.")
+            return True
         GLib.source_remove(self.timer)
         GLib.source_remove(self.update_timer)
         return False
@@ -311,6 +324,9 @@ class Window(Adw.ApplicationWindow):
             self.update()
             return
         if not self.cards:
+            if self.page == "Hardware":
+                self.driver_panel()
+                self.body.append(self.setup_links())
             self.body.append(label("No Intel GPUs detected"))
             return
         getattr(
@@ -455,6 +471,11 @@ class Window(Adw.ApplicationWindow):
         if not c:
             p = self.panel("Monitoring only")
             self.setup_panel(p, d)
+            if (
+                not (d.path / "tile0/gt0/arctune").is_dir()
+                or driver_setup.PENDING.exists()
+            ):
+                self.driver_panel()
             return
         actual = c.current
         draft = d.draft or actual
@@ -890,7 +911,12 @@ class Window(Adw.ApplicationWindow):
             )
 
             def sensitivity():
-                install.set_sensitive(not self.update_busy and not self.testing())
+                install.set_sensitive(
+                    not self.update_busy
+                    and not self.testing()
+                    and not self.setup_busy
+                    and not driver_setup.PENDING.exists()
+                )
 
             self.updates.append(sensitivity)
             actions.append(install)
@@ -932,7 +958,10 @@ class Window(Adw.ApplicationWindow):
         if (
             self.update_busy
             or self.installed_update
-            or (action == "install" and self.testing())
+            or (
+                action == "install"
+                and (self.testing() or self.setup_busy or driver_setup.PENDING.exists())
+            )
         ):
             return
         candidate = self.candidate
@@ -979,7 +1008,7 @@ class Window(Adw.ApplicationWindow):
         compatible = kernel == KERNEL and os.uname().machine == "x86_64"
         driver = (d.path / "tile0/gt0/arctune").is_dir()
         for title, value in [
-            ("GPU", d.name if supported else "Monitoring only"),
+            ("Mode", "Tuning" if d.control else "Monitoring only"),
             ("Kernel", kernel + (" · Tested" if compatible else " · Untested")),
             (
                 "Sensors",
@@ -993,7 +1022,14 @@ class Window(Adw.ApplicationWindow):
             p.append(row(label(title, grow=True), label(value, "muted")))
         if d.control:
             return
-        if supported and compatible and driver:
+        step = next_step(d.path.name)
+        if (
+            supported
+            and compatible
+            and driver
+            and step in ("first", "verify")
+            and not driver_setup.PENDING.exists()
+        ):
             confirm = Gtk.CheckButton(
                 label="Factory settings confirmed after a full power-off"
             )
@@ -1001,7 +1037,9 @@ class Window(Adw.ApplicationWindow):
                 "Check against a known stock configuration with other tuning tools disabled. Setup compares two boots and grants this account control of all enrolled GPUs."
             )
             start = button(
-                "Set up tuning",
+                "Verify factory settings"
+                if step == "verify"
+                else "Save factory reference",
                 "Save or verify this card’s factory reference. Administrator approval required.",
                 lambda: self.start_setup(d),
                 "primary",
@@ -1009,7 +1047,9 @@ class Window(Adw.ApplicationWindow):
             start.set_sensitive(False)
             confirm.connect(
                 "toggled",
-                lambda c: start.set_sensitive(c.get_active() and not self.setup_busy),
+                lambda c: start.set_sensitive(
+                    c.get_active() and not self.setup_busy and not self.installed_update
+                ),
             )
             p.append(confirm)
             access = label(
@@ -1018,28 +1058,35 @@ class Window(Adw.ApplicationWindow):
             access.set_wrap(True)
             p.append(access)
             p.append(start)
-        status = self.setup_messages.get(d.path, d.error)
+        hint = {
+            "shutdown": "Reference saved. Power off before verification.",
+            "restart": "Verified. Restart to connect the controller.",
+            "configured": "Previously configured. Check controller access or Recovery.",
+        }.get(step, "")
+        status = self.setup_messages.get(d.path, hint or d.error)
+        if step in ("shutdown", "restart") and not self.setup_busy:
+            p.append(
+                button(
+                    "Power off…",
+                    "Finish setup for any remaining cards first.",
+                    self.power_off,
+                )
+            )
         if status:
             msg = label(status, "muted")
             msg.set_wrap(True)
             p.append(msg)
-        p.append(
-            row(
-                *[
-                    Gtk.LinkButton(
-                        uri=guide(page),
-                        label=title,
-                    )
-                    for page, title in [
-                        ("development", "Setup guide"),
-                        ("recovery", "Recovery"),
-                    ]
-                ]
-            )
+        if self.page != "Hardware":
+            p.append(self.setup_links())
+
+    def setup_links(self):
+        return row(
+            Gtk.LinkButton(uri=guide("development"), label="Setup guide"),
+            Gtk.LinkButton(uri=guide("recovery"), label="Recovery"),
         )
 
     def start_setup(self, d):
-        if self.setup_busy:
+        if self.setup_busy or self.installed_update or driver_setup.PENDING.exists():
             return
         self.setup_busy = True
         self.setup_messages[d.path] = "Checking factory settings…"
@@ -1074,10 +1121,172 @@ class Window(Adw.ApplicationWindow):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def confirm_action(self, title, body, action, callback):
+        dialog = Adw.MessageDialog(
+            transient_for=self, modal=True, heading=title, body=body
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("accept", action)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect(
+            "response", lambda _, choice: callback() if choice == "accept" else None
+        )
+        dialog.present()
+
+    def power_off(self):
+        def request_shutdown():
+            if self.setup_busy or self.testing():
+                self.message("Finish setup, trials and recordings first.")
+                return
+
+            def worker():
+                try:
+                    result = subprocess.run(
+                        ["/usr/bin/systemctl", "poweroff"],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if result.returncode:
+                        GLib.idle_add(
+                            self.message,
+                            result.stderr.strip() or "Use the desktop power menu.",
+                        )
+                except OSError as exc:
+                    GLib.idle_add(self.message, str(exc))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        self.confirm_action(
+            "Power off this PC?",
+            "Save your work and close other applications first. Start the PC again manually.",
+            "Power off",
+            request_shutdown,
+        )
+
+    def driver_panel(self):
+        pending = driver_setup.PENDING.exists()
+        managed = (driver_setup.STATE / "managed").is_file()
+        supported = (
+            os.uname().release == KERNEL
+            and os.uname().machine == "x86_64"
+            and any(d.name == "Arc Pro B70" for d in self.cards)
+        )
+        present = any((d.path / "tile0/gt0/arctune").is_dir() for d in self.cards)
+        if not (
+            pending or managed or self.driver_status or (supported and not present)
+        ):
+            return
+        panel = self.panel()
+        heading = row(label("Xe driver · All GPUs", "heading2", True))
+        panel.append(heading)
+        if self.driver_working:
+            text = label(self.driver_status, grow=True)
+            text.set_wrap(True)
+            panel.append(row(Gtk.Spinner(spinning=True), text))
+            self.updates.append(lambda: text.set_text(self.driver_status))
+            return
+        if self.driver_status or pending:
+            text = label(
+                self.driver_status
+                or "Driver change pending. Power off and start again."
+            )
+            text.set_wrap(True)
+            text.set_selectable(True)
+            panel.append(text)
+        if pending:
+            power = button(
+                "Power off…",
+                "Save your work before shutting down.",
+                self.power_off,
+                "primary",
+            )
+            power.set_sensitive(not self.setup_busy and not self.testing())
+            heading.append(power)
+            return
+        if managed:
+            action = "restore"
+            title = "Restore original driver"
+            detail = "Disable tuning for all cards and restore the saved boot image. Return each card to factory settings first. A full shutdown is required."
+            style = None
+        elif supported and not present:
+            action = "install"
+            title = "Enable tuning"
+            detail = "ArcTune will download Linux 7.2.6 (153 MB), install missing build tools and headers, and back up the boot image before updating it. This affects all Xe GPUs. Keep a working fallback kernel. You choose when to power off."
+            style = "primary"
+        else:
+            return
+        control = button(
+            title + "…",
+            detail,
+            lambda: self.confirm_action(
+                title + "?", detail, title, lambda: self.start_driver(action)
+            ),
+            style,
+        )
+
+        def sensitive():
+            control.set_sensitive(
+                not (
+                    self.setup_busy
+                    or self.testing()
+                    or self.update_busy
+                    or self.installed_update
+                )
+            )
+
+        self.updates.append(sensitive)
+        sensitive()
+        heading.append(control)
+
+    def start_driver(self, action):
+        if (
+            self.setup_busy
+            or self.testing()
+            or self.update_busy
+            or self.installed_update
+        ):
+            return
+        self.setup_busy = self.driver_working = True
+        self.driver_status = "Waiting for administrator approval…"
+        self.render()
+        dialog = Adw.MessageDialog(
+            transient_for=self, modal=True, heading="Xe driver", body=self.driver_status
+        )
+        dialog.set_extra_child(Gtk.Spinner(spinning=True))
+        dialog.set_deletable(False)
+        dialog.connect("close-request", lambda *_: self.driver_working)
+        dialog.present()
+
+        def status(message):
+            self.driver_status = message
+            dialog.set_body(message)
+            return False
+
+        def done(message):
+            self.setup_busy = self.driver_working = False
+            dialog.destroy()
+            self.driver_status = message
+            self.go("Hardware")
+            return False
+
+        def worker():
+            try:
+                message = driver_setup.request(
+                    action, lambda line: GLib.idle_add(status, line)
+                )
+            except Exception as exc:
+                message = str(exc)
+            GLib.idle_add(done, message)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def hardware(self):
+        self.driver_panel()
         for i, d in enumerate(self.cards):
             p = self.panel(f"GPU {i + 1}   ·   {d.name}")
             self.setup_panel(p, d)
+        self.body.append(self.setup_links())
         self.body.append(
             button(
                 "Export compatibility report",

@@ -45,7 +45,9 @@ sudo systemctl enable arctune.service arctune-sleep.service
 
 ## Undo a staged driver
 
-For installations made by the matching staging helper only, boot the alternative kernel if needed and run the following before removing the package.
+If the dashboard installed the driver, select **Hardware → Restore original driver**. Confirm only after saving your work and returning all cards to factory settings where possible. Power off when prompted.
+
+If the dashboard is unavailable, for installations made by the matching staging helper only, boot the alternative kernel if needed and run the following before removing the package.
 
 ```sh
 sudo /usr/lib/arctune/kernel/stage-xe.sh --restore
