@@ -1,10 +1,44 @@
-# Arc Pro B70 inference measurements
+# Arc Pro B70 inference benchmarks
 
-## Performance at a fixed cap
+## 32K fixed-power comparison · GPU 2
 
-On card A, holding the limit at 275 W and changing only the requested voltage offset from 0 to −50 mV raised mean prompt clocks by 98 MHz. Decode throughput rose 9.5% and the full request finished 3.6% sooner. Mean board draw was 274.7 W and 271.0 W respectively. This pair is a single observation per setting. Starting temperatures differed. We have no equivalent factory-voltage control at 230 W.
+Qwen3.8-27B Uncensored, 4-bit EXL3, one Arc Pro B70 on Linux 7.2.6. Each row averages two runs. The 275 W rows use the factory power limit. At 180 W, −30 mV increased average prompt clocks by 100 MHz and reduced time to first token by 0.63 seconds, with both settings averaging 180.4 W.
 
-## Energy at a lower cap
+| Limit | Offset | Time to first token | Decode tok/s | Total time | Mean W | Wh/request | Prompt / decode clock | Peak GPU / VRAM |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 275 W | 0 mV | 11.99 s | 68.56 | 26.96 s | 274.7 | 2.057 | 2496 / 2692 MHz | 65.5 / 64.0 °C |
+| 275 W | −30 mV | 11.81 s | 83.43 | 24.14 s | 275.1 | 1.845 | 2556 / 2750 MHz | 66.5 / 66.0 °C |
+| 230 W | 0 mV | 12.91 s | 77.88 | 26.14 s | 230.2 | 1.671 | 2249 / 2456 MHz | 64.0 / 66.0 °C |
+| 230 W | −30 mV | 12.61 s | 86.40 | 24.45 s | 230.2 | 1.563 | 2322 / 2526 MHz | 63.5 / 67.0 °C |
+| 180 W | 0 mV | 15.19 s | 73.51 | 29.10 s | 180.4 | 1.458 | 1821 / 2062 MHz | 60.0 / 65.0 °C |
+| 180 W | −30 mV | 14.56 s | 76.90 | 27.86 s | 180.4 | 1.396 | 1921 / 2143 MHz | 59.5 / 65.0 °C |
+
+Changes with −30 mV at the same power limit. Positive throughput changes mean more tokens per second. Negative time or energy changes mean less per request.
+
+| Limit | Effective prompt throughput | Decode throughput | Total time | Energy per request |
+|---:|---:|---:|---:|---:|
+| 275 W | +1.5% | +21.7% | −10.4% | −10.3% |
+| 230 W | +2.4% | +10.9% | −6.5% | −6.4% |
+| 180 W | +4.3% | +4.6% | −4.3% | −4.3% |
+
+[Per-request CSV](benchmarks-32k.csv)
+
+### Method
+
+- 31,744 input and 1,024 output tokens per run at 32,768 total context. Same synthetic prompt, temperature 0, seed 42 and prefix caching disabled. A full request warmed the server before timing. Automatic fans, 1,200–2,800 MHz limits and a 30-second pause between requests.
+- vLLM 0.26.1 development build (568afb3a1) with exl3xpu, FP8 KV cache and three-token MTP speculation. GPU 2 was the only device exposed to the server. Token counts, short output checks and voltage and power readback passed. No new GPU faults appeared in the kernel log.
+- Effective prompt throughput divides input tokens by time to first output. Decode uses the first-to-last streamed output window. Acceptance of speculative tokens varied, so decode throughput also reflects generation behavior. Prompt throughput and clocks provide the cleaner fixed-work comparison.
+- Energy uses the GPU board’s counter across the request. Temperature columns average the peak of each run. Fan speeds and starting temperatures varied. The samples describe this workload on this card.
+
+Prompt token IDs SHA-256: `cba919104d931849268d47f614cfea1bd5a40f709f043cff99a9730a3c20e02d`
+
+## Earlier 126K and dual-GPU measurements
+
+### Performance at a fixed cap
+
+On card A, holding the limit at 275 W and changing only the requested voltage offset from 0 to −50 mV raised mean prompt clocks by 98 MHz. Decode throughput rose 9.5% and the full request finished 3.6% sooner. Mean board draw was 274.7 W and 271.0 W respectively. This pair is a single observation per setting. Starting temperatures differed. The newer 32K series above includes a factory-voltage 230 W control.
+
+### Energy at a lower cap
 
 On card B, moving from factory settings to 230 W and −60 mV used **14.5% less board energy** and took **2.2% longer** per request. At the same cap, going from −50 to −60 mV saved only 0.045 Wh. With three runs per setting, that small difference may be ordinary variation.
 
@@ -12,11 +46,11 @@ On card B, moving from factory settings to 230 W and −60 mV used **14.5% less 
 
 [Download the measurements](benchmarks.csv) including time to first output, clocks during both phases and peak memory temperatures. Each row contains a setting average. These are historical development tests using an earlier tuning implementation. They do not validate every ArcTune build or establish safe offsets.
 
-## One card at a time
+### One card at a time
 
 Qwen3.8-27B EXL3, 126,000 input tokens, 1,024 output tokens, temperature 0 and seed 42. Prompt cache reuse was excluded. The workload included checks before and after inference. Telemetry was sampled at roughly one second intervals. Board energy excludes the rest of the computer. Decode speed covers generation only. Elapsed time includes prompt processing.
 
-### Card B · three completed requests per setting
+#### Card B · three completed requests per setting
 
 | Offset / cap | Mean W | Wh/request | Seconds | Decode tok/s | Prompt MHz | Peak GPU °C |
 |---|---:|---:|---:|---:|---:|---:|
@@ -26,7 +60,7 @@ Qwen3.8-27B EXL3, 126,000 input tokens, 1,024 output tokens, temperature 0 and s
 
 At the two endpoints, completed requests per board kWh rose from about 123 to 143. Both voltage and cap changed.
 
-### Card A · separate power sweep and repeat series
+#### Card A · separate power sweep and repeat series
 
 | Offset / cap | Runs | Mean W | Wh/request | Seconds | Decode tok/s | Prompt MHz | Peak GPU °C |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -40,13 +74,13 @@ The first two rows are individual observations from the power sweep. Lower caps 
 
 **Failures matter.** Card A stalled at −75 mV even at 230 W after passing shorter tests. A repeat at −60 mV and 275 W also failed. Failed jobs have no comparable energy per completed request. The cause was not isolated. Do not copy another board’s offset or factory curve.
 
-## Longer-term use
+### Longer-term use
 
 The tables describe individual inference requests. In multi-day agentic coding and testing, both −50 and −60 mV proved unreliable despite some successful long requests. We found those offsets dependable only with smaller models at contexts up to 32K. This is an observation on our system, not a universal context threshold.
 
 Both B70s remained stable at −35 mV and 230 W across the models we used through 256K context. Larger contexts may work but remain untested. We did not measure the fixed-cap speedup at −35 mV.
 
-## Two cards · separate workload
+### Two cards · separate workload
 
 One completed Linux 7.2.6 run used Qwen3.8-27B FP8 across two B70s with tensor parallelism, FP8 KV cache and speculative decoding. Both cards used 230 W and −60 mV. With 196,608 input and 1,024 output tokens, first output arrived after 167.18 s and completion took 197.73 s. Decode averaged 33.49 tokens/s. Combined board draw averaged 448.4 W and energy totalled 24.63 Wh. GPU peaks were 69 °C and 68 °C.
 

@@ -13,14 +13,15 @@
 
 A power cap limits how many watts the GPU can draw. Lowering voltage can help it sustain higher clocks within that limit.
 
-On an Arc Pro B70, **−50 mV delivered 9.5% more decode tokens per second at the same 275 W cap** in a paired 27B inference test.
+**−30 mV improved prompt throughput by 1.5–4.3% at the same power limits** on one Arc Pro B70 running Qwen3.8-27B at 32K context. The largest gain was at 180 W.
 
-| 275 W cap | Prompt clock | Decode | Total time | Board energy |
-|---|---:|---:|---:|---:|
-| Factory voltage | 2,573 MHz | 43.5 tok/s | 106.3 s | 8.11 Wh |
-| −50 mV | 2,672 MHz | 47.6 tok/s | 102.5 s | 7.72 Wh |
+| Power limit | Prompt clock, stock → −30 mV | Time to first token, stock → −30 mV | Decode tok/s, stock → −30 mV |
+|---:|---:|---:|---:|
+| 275 W | 2496 → 2556 MHz | 11.99 → 11.81 s | 68.56 → 83.43 |
+| 230 W | 2249 → 2322 MHz | 12.91 → 12.61 s | 77.88 → 86.40 |
+| 180 W | 1821 → 1921 MHz | 15.19 → 14.56 s | 73.51 → 76.90 |
 
-One run per setting, with 126,000 input and 1,024 output tokens. [More power limits, repeated runs and failures](docs/benchmarks.md)
+Two runs per setting. 275 W is the factory limit. Speculative decoding makes decode rates more variable. [Full results, energy and per-run data](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
 
 ## What held up in daily use
 
