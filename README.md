@@ -41,17 +41,18 @@ Stability varies by card. Start at factory settings and test your own workload b
 
 ## Help test Arc Pro B65, B60 and B50
 
-ArcTune 1.3.1 identifies these cards by model and reads the sensors your Linux driver exposes. Monitoring is available on compatible Debian and Ubuntu systems. Voltage, power-limit and clock controls are available only for supported B70 setups. [Intel's Linux GPU support matrix](https://dgpu-docs.intel.com/overview/support-matrix/omix-support-matrix.html)
+ArcTune identifies these cards by model and reads the sensors Linux exposes. From 1.3.2, **Tuning** shows a power slider when the standard Xe driver exposes a writable board limit. Voltage and clock controls require a supported B70 setup. [Intel's Linux GPU support matrix](https://dgpu-docs.intel.com/overview/support-matrix/omix-support-matrix.html)
 
-1. Install ArcTune 1.3.1 or later and leave your current driver and GPU settings in place. [Latest release](https://github.com/somemoretea/ArcTune/releases/latest)
+1. Install ArcTune 1.3.2 or later with your current Linux driver. [Latest release](https://github.com/somemoretea/ArcTune/releases/latest)
 2. Open **Hardware** and **Overview**. Check whether the card appears and which readings work at idle and during a workload you already use.
-3. Tell us your card's brand and model, Linux version, and which readings work or are missing. Use **Hardware → Copy report**, even if no GPU appears. Reports of install errors or missing cards are welcome. [Submit a hardware report](https://github.com/somemoretea/ArcTune/issues/new?template=hardware.md)
+3. If **Tuning** offers a power slider, try a small reduction. Record the original limit, the value you requested and what the driver applied. The new control was tested in simulation and we welcome physical results. [Board power guide](docs/board-power.md)
+4. Tell us your card's brand and model, Linux version, and which readings work or are missing. Use **Hardware → Copy report**, even if no GPU appears. Reports of install errors or missing cards are welcome. [Submit a hardware report](https://github.com/somemoretea/ArcTune/issues/new?template=hardware.md)
 
 ## Technical details
 
 - **Monitoring** depends on the sensors Linux exposes for each card.
 - **B70 tuning** uses a patched Xe driver. Guided setup targets Ubuntu x86-64 with dracut and kernel `7.2.6-070206-generic`. The driver builds successfully. A fresh install through the full boot and recovery sequence still needs independent hardware testing. [Setup](docs/development.md) · [Recovery](docs/recovery.md)
-- **ArcTune 1.3** adds local Save and Load profile controls, saved-session comparisons, per-GPU and combined board energy, and restore alerts. [Release notes](https://github.com/somemoretea/ArcTune/releases/tag/v1.3.0)
+- **ArcTune 1.3.2** adds recognized board names, live board limits and power-only sliders on supported Xe setups. [Release notes](https://github.com/somemoretea/ArcTune/releases/tag/v1.3.2)
 
 ![Two B70s with independent settings and combined power monitoring](docs/images/overview.png)
 

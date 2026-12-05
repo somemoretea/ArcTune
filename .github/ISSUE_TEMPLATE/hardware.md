@@ -16,7 +16,11 @@ title: "Hardware report"
 
 **Which readings worked at idle and under load?**
 
-<!-- Power, GPU temperature, memory temperature, clocks, fan speed and power limit. List any readings that stayed blank or looked wrong. Use your current driver and GPU settings for a B65, B60 or B50. -->
+<!-- Power, GPU temperature, memory temperature, clocks, fan speed and power limit. List any readings that stayed blank or looked wrong. Use your current Linux driver. -->
+
+**Power slider, if tested**
+
+<!-- Was the sustained or burst slider available? Include the original, requested and applied limits in watts, plus any errors. -->
 
 **Workload and duration, if tested**
 
