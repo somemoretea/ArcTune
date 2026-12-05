@@ -41,6 +41,8 @@ Stability varies by card. Start at factory settings and test your own workload b
 
 ## Help test Arc Pro B65, B60 and B50
 
+[Compatibility table and community reports](docs/compatibility.md)
+
 ArcTune identifies these cards by model and reads the sensors Linux exposes. From 1.3.2, **Tuning** shows a power slider when the standard Xe driver exposes a writable board limit. Voltage and clock controls require a supported B70 setup. [Intel's Linux GPU support matrix](https://dgpu-docs.intel.com/overview/support-matrix/omix-support-matrix.html)
 
 1. Install ArcTune 1.3.2 or later with your current Linux driver. [Latest release](https://github.com/somemoretea/ArcTune/releases/latest)

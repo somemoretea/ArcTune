@@ -1,5 +1,6 @@
 """Run with the installed package under Xvfb, without host GPU access."""
 
+from dataclasses import replace
 import sys
 import tempfile
 from pathlib import Path
@@ -129,6 +130,47 @@ def activate(app):
         find("Load").emit("clicked")
         assert window.values().offset == -30 and d.control.current.offset == 0
         assert window.apply_button.get_sensitive()
+        enrolled_hw = d.path / "hwmon/hwmon0"
+        enrolled_hw.mkdir(parents=True)
+        (enrolled_hw / "name").write_text("xe")
+        (d.path / "driver").symlink_to("/sys/bus/pci/drivers/xe")
+        burst = enrolled_hw / "power1_cap"
+        burst.write_text("275000000")
+
+        def start_trial(settings, advanced, trial):
+            assert trial
+            d.control.current = settings
+            d.control.trial = (a.time.monotonic() + 60,)
+            burst.write_text(str(settings.watts * 1_000_000))
+
+        def finish_trial(keep):
+            assert not keep
+            d.control.current = replace(d.control.current, watts=275)
+            d.control.trial = None
+            burst.write_text("275000000")
+
+        d.control.apply = start_trial
+        d.control.finish = finish_trial
+        window.power.set_value(260)
+        find("Test 60 s").emit("clicked")
+        assert (
+            window.compatibility_report()["devices"][0]["power_limit_results"]["burst"][
+                "status"
+            ]
+            == "trial"
+        )
+        find("Revert").emit("clicked")
+        result = window.compatibility_report()["devices"][0]["power_limit_results"][
+            "burst"
+        ]
+        assert result == {
+            "before_w": 275,
+            "requested_w": 260,
+            "readback_w": 260,
+            "status": "reverted",
+            "mode": "arctune_trial",
+            "final_w": 275,
+        }
         window.go("Hardware")
         find("Copy report").emit("clicked")
         window.go("Overview")
@@ -217,6 +259,44 @@ def activate(app):
         cap.set_value(172)
         assert find("Apply lower limit").get_sensitive()
         assert (hw / "power1_max").read_text() == "195000000"
+
+        version = monitor_path / "xe.mei-gscfi.0/mei/mei9/fw_ver"
+        version.parent.mkdir(parents=True)
+        version.write_text("0:203.0.0.1589\n")
+        original_run = a.subprocess.run
+
+        def simulate_power(command, **kwargs):
+            assert command[-3:] == ["sustained", "195000000", "172"]
+            (hw / "power1_max").write_text("172000000")
+            return SimpleNamespace(returncode=0, stdout="172", stderr="")
+
+        a.subprocess.run = simulate_power
+        try:
+            find("Apply lower limit").emit("clicked")
+            while window.setup_busy:
+                a.GLib.MainContext.default().iteration(True)
+        finally:
+            a.subprocess.run = original_run
+        window.go("Hardware")
+        copied = []
+
+        def clip_read(clipboard, result):
+            copied.append(a.json.loads(clipboard.read_text_finish(result)))
+
+        find("Copy report").emit("clicked")
+        window.get_clipboard().read_text_async(None, clip_read)
+        while not copied:
+            a.GLib.MainContext.default().iteration(True)
+        new_report = copied[0]["devices"][-1]
+        assert new_report["firmware"]["mei_gsc_versions"] == ["0:203.0.0.1589"]
+        assert new_report["board_limits_w"] == {"sustained": 172}
+        assert new_report["power_limit_results"]["sustained"] == {
+            "before_w": 195,
+            "requested_w": 172,
+            "readback_w": 172,
+            "status": "applied",
+            "mode": "native_xe",
+        }
 
     def finish():
         assert (

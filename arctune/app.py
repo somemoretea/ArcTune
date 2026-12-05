@@ -7,6 +7,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import time
 from collections import deque
 from dataclasses import asdict
@@ -33,6 +34,7 @@ from .core import (
     undetected_arc_pro,
     session_efficiency,
 )
+from .firmware import mei_versions, query_xpu
 from .power import WATT, board_limits, native_limits
 from .service import request
 from .setup import KERNEL, next_step
@@ -188,6 +190,7 @@ class Device:
         self.recording = None
         self.stats = LiveStats()
         self.restore_notice = None
+        self.power_results = {}
         self.draft = None
         self.advanced = False
         self.error = ""
@@ -228,6 +231,7 @@ class Window(Adw.ApplicationWindow):
             application=app, title="ArcTune", default_width=1100, default_height=820
         )
         self.update_busy = False
+        self.report_busy = False
         self.update_status = "Checking for updates…"
         self.candidate = None
         self.syncing = False
@@ -412,6 +416,10 @@ class Window(Adw.ApplicationWindow):
                 d.refresh()
             new = (d.control.current, bool(d.control.trial)) if d.control else None
             if old != new:
+                if old and old[1] and new and not new[1]:
+                    result = d.power_results.get("burst")
+                    if result and result["status"] == "trial":
+                        result.update(status="trial_ended", final_w=new[0].watts)
                 d.draft = None
                 redraw = True
             if d.restore_notice != previous_notice:
@@ -822,13 +830,21 @@ class Window(Adw.ApplicationWindow):
         self.setup_busy = True
         self.message("Waiting for administrator approval…")
 
-        def done(result, ok):
+        def done(message, status):
             self.setup_busy = False
+            readback = board_limits(device.path).get(limit.kind)
+            device.power_results[limit.kind] = {
+                "before_w": limit.current / WATT,
+                "requested_w": watts,
+                "readback_w": readback,
+                "status": status,
+                "mode": "native_xe",
+            }
             self.render()
-            if ok:
-                self.toast(f"Board limit applied · {result} W")
+            if status == "applied":
+                self.toast(f"Board limit applied · {message} W")
             else:
-                self.message(result)
+                self.message(message)
             return False
 
         def worker():
@@ -851,19 +867,16 @@ class Window(Adw.ApplicationWindow):
                     GLib.idle_add(
                         done,
                         "Power change cancelled or administrator approval unavailable.",
-                        False,
+                        "authorization_unavailable",
                     )
+                elif result.returncode == 0:
+                    GLib.idle_add(done, result.stdout.strip(), "applied")
                 else:
-                    message = (
-                        result.stdout.strip()
-                        if result.returncode == 0
-                        else result.stderr.strip()
-                    )
                     GLib.idle_add(
-                        done, message or "Power change failed.", result.returncode == 0
+                        done, result.stderr.strip() or "Power change failed.", "failed"
                     )
             except OSError as exc:
-                GLib.idle_add(done, str(exc), False)
+                GLib.idle_add(done, str(exc), "failed")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -935,23 +948,44 @@ class Window(Adw.ApplicationWindow):
             fn()
             d.draft = None
             self.render()
+            return True
         except (OSError, ValueError, KeyError, TypeError) as exc:
             if d.remote:
                 d.refresh()
             self.render()
             self.message(str(exc))
+            return False
 
     def apply(self, trial):
         if self.card.recording or self.combined_recording:
             return
-        self.operation(
-            lambda: self.card.control.apply(
-                self.values(), self.advanced.get_active(), trial
-            )
-        )
+        device = self.card
+        before = device.control.current.watts
+        target = self.values()
+        if self.operation(
+            lambda: device.control.apply(target, self.advanced.get_active(), trial)
+        ):
+            status = "trial" if trial else "applied"
+        else:
+            status = "failed"
+        if target.watts != before:
+            device.power_results["burst"] = {
+                "before_w": before,
+                "requested_w": target.watts,
+                "readback_w": board_limits(device.path).get("burst"),
+                "status": status,
+                "mode": "arctune_trial" if trial else "arctune_tuning",
+            }
 
     def finish(self, keep):
-        self.operation(lambda: self.card.control.finish(keep))
+        device = self.card
+        if self.operation(lambda: device.control.finish(keep)):
+            result = device.power_results.get("burst")
+            if result and result["status"] == "trial":
+                result.update(
+                    status="kept" if keep else "reverted",
+                    final_w=device.control.current.watts,
+                )
 
     def profile_controls(self, panel):
         names = sorted(self.profiles, key=str.casefold)
@@ -1858,7 +1892,7 @@ class Window(Adw.ApplicationWindow):
                 button(
                     "Export report",
                     "Save a compatibility report",
-                    lambda: self.export(self.compatibility_report()),
+                    lambda: self.collect_compatibility(self.export),
                 ),
                 Gtk.LinkButton(uri=HARDWARE_REPORT, label="Report hardware"),
             )
@@ -1882,6 +1916,19 @@ class Window(Adw.ApplicationWindow):
                     ],
                     "sensor_sources": d.sensors.sources,
                     "board_limits_w": board_limits(d.path),
+                    "power_limit_results": {
+                        kind: dict(result) for kind, result in d.power_results.items()
+                    },
+                    "firmware": {"mei_gsc_versions": versions}
+                    if (versions := mei_versions(d.path))
+                    else {},
+                    "pci_function": (
+                        "virtual"
+                        if (d.path / "physfn").exists()
+                        else "physical"
+                        if (d.path / "sriov_totalvfs").exists()
+                        else "unknown"
+                    ),
                     "tuning": bool(d.control),
                 }
             )
@@ -1902,9 +1949,36 @@ class Window(Adw.ApplicationWindow):
             "pci_devices_without_drm": undetected_arc_pro(d.path for d in self.cards),
         }
 
+    def collect_compatibility(self, deliver):
+        if self.report_busy:
+            return
+        report = self.compatibility_report()
+        executable = shutil.which("xpu-smi")
+        paths = [d.path for d in self.cards]
+        if not executable or not paths:
+            deliver(report)
+            return
+        self.report_busy = True
+        self.toast("Reading firmware versions…")
+
+        def done():
+            self.report_busy = False
+            deliver(report)
+            return False
+
+        def worker():
+            for data, path in zip(report["devices"], paths):
+                data["firmware"].update(query_xpu(executable, path))
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def copy_compatibility(self):
-        self.get_clipboard().set(json.dumps(self.compatibility_report(), indent=2))
-        self.toast("Compatibility report copied")
+        def copy(report):
+            self.get_clipboard().set(json.dumps(report, indent=2))
+            self.toast("Compatibility report copied")
+
+        self.collect_compatibility(copy)
 
 
 def color(i):
