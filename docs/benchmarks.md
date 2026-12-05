@@ -1,5 +1,7 @@
 # Arc Pro B70 inference benchmarks
 
+Test hardware consisted of two ASRock Intel Arc Pro B70 32 GB cards. Cards A and B are separate physical boards.
+
 ## 32K fixed-power comparison · GPU 2
 
 Qwen3.8-27B Uncensored, 4-bit EXL3, one Arc Pro B70 on Linux 7.2.6. Each row averages two runs. The 275 W rows use the factory power limit. At 180 W, −30 mV increased average prompt clocks by 100 MHz and reduced time to first token by 0.63 seconds, with both settings averaging 180.4 W.

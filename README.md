@@ -11,10 +11,10 @@
 
 1. Download the file ending in `.deb` under **Assets** and open it in your software installer. The app package is for Debian and Ubuntu. [Download ArcTune](https://github.com/somemoretea/ArcTune/releases/latest) · [Verify the download](docs/releases.md#installation-and-recovery)
 2. Open **ArcTune → Hardware** to see what your GPU supports. You can start monitoring as soon as Linux provides sensor readings.
-3. To undervolt a B70, check the requirements in the setup guide, then choose **Enable tuning** in **Hardware**. ArcTune guides you through setting up the driver and checking each card's factory settings. Expect a few power cycles on the first setup. [B70 setup guide](docs/development.md)
+3. To undervolt a supported B70, check the setup requirements, then choose **Enable tuning** in **Hardware**. ArcTune guides you through setting up the driver and checking each card's factory settings. Expect a few power cycles on the first setup. [B70 setup guide](docs/development.md)
 4. In **Tuning**, try a small change with **Test 60 s**. Test your usual workload before turning on automatic restoration at startup or after sleep. [Recovery guide](docs/recovery.md)
 
-[Benchmarks](#performance-on-our-arc-pro-b70) · [Technical details](#technical-details) · [What's new in 1.3](docs/notes/1.3.0.md)
+[Help test a B65, B60 or B50](#help-test-arc-pro-b65-b60-and-b50) · [Benchmarks](#performance-on-our-arc-pro-b70) · [Technical details](#technical-details) · [What's new in 1.3](docs/notes/1.3.0.md)
 
 <a name="why-undervolt"></a>
 
@@ -28,7 +28,7 @@
 | 230 W | 2,518 tok/s (+2.4%) | 12.61 s | 86.4 tok/s | 24.45 s | 1.56 Wh |
 | 180 W | 2,180 tok/s (+4.3%) | 14.56 s | 76.9 tok/s | 27.86 s | 1.40 Wh |
 
-Measured on GPU 2 with Qwen3.8-27B EXL3 4-bit, 31,744 input tokens and 1,024 output tokens. Each row averages two runs. Speculative token acceptance varied, which affects decode speed. [Stock-voltage comparisons and per-run data](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
+Measured on one of our two ASRock Arc Pro B70 32 GB cards with Qwen3.8-27B EXL3 4-bit, 31,744 input tokens and 1,024 output tokens. Each row averages two runs. Speculative token acceptance varied, which affects decode speed. [Stock-voltage comparisons and per-run data](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
 
 ## What held up in daily use
 
@@ -38,6 +38,14 @@ Measured on GPU 2 with Qwen3.8-27B EXL3 4-bit, 31,744 input tokens and 1,024 out
 Stability varies by card. Start at factory settings and test your own workload before enabling automatic restoration.
 
 ![ArcTune showing separate voltage curves and power controls](docs/images/tuning.png)
+
+## Help test Arc Pro B65, B60 and B50
+
+The Debian/Ubuntu package can be installed on systems that already recognize these cards. ArcTune can try to read the sensors your current Linux driver exposes. Voltage, power-limit and clock controls are available only for supported B70 setups. [Intel's Linux GPU support matrix](https://dgpu-docs.intel.com/overview/support-matrix/omix-support-matrix.html)
+
+1. Install ArcTune and leave your current driver and GPU settings in place. [Latest release](https://github.com/somemoretea/ArcTune/releases/latest)
+2. Open **Hardware** and **Overview**. Check whether the card appears and which readings work at idle and during a workload you already use. The card may appear as **Intel GPU**.
+3. Tell us your card's brand and model, Linux version, and which readings work or are missing. Paste **Hardware → Copy report** if available. Reports of install errors or missing cards are welcome. [Submit a hardware report](https://github.com/somemoretea/ArcTune/issues/new?template=hardware.md)
 
 ## Technical details
 
