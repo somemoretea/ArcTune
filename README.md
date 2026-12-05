@@ -1,15 +1,20 @@
 <p align="center"><img src="assets/arctune.svg" width="82" alt=""></p>
 <h1 align="center">ArcTune</h1>
-<p align="center">Undervolt Intel Arc GPUs on Linux for more performance at the same power limit.</p>
+<p align="center">Monitor your Intel Arc GPU on Linux. Lower the voltage on a supported Arc Pro B70 to get more performance at the same power limit.</p>
 <p align="center">
 <a href="https://github.com/somemoretea/ArcTune/releases/latest"><img alt="Stable release" src="https://img.shields.io/github/v/release/somemoretea/ArcTune?label=Download&color=19876e"></a>
 <a href="https://github.com/somemoretea/ArcTune/actions/workflows/checks.yml"><img alt="Checks" src="https://github.com/somemoretea/ArcTune/actions/workflows/checks.yml/badge.svg"></a>
 <a href="LICENSE"><img alt="GPL v2" src="https://img.shields.io/badge/license-GPL%20v2-blue"></a>
 </p>
 
-**[Download for Debian and Ubuntu](https://github.com/somemoretea/ArcTune/releases/latest)** · [Setup](docs/development.md) · [Benchmarks](docs/benchmarks.md) · [Recovery](docs/recovery.md)
+## Quick start
 
-The 1.3 source on main adds local profile controls, saved-session comparisons and per-GPU or combined energy tracking. [1.3 changes](docs/notes/1.3.0.md)
+1. Download the file ending in `.deb` under **Assets** and open it in your software installer. The app package is for Debian and Ubuntu. [Download ArcTune](https://github.com/somemoretea/ArcTune/releases/latest) · [Verify the download](docs/releases.md#installation-and-recovery)
+2. Open **ArcTune → Hardware** to see what your GPU supports. You can start monitoring as soon as Linux provides sensor readings.
+3. To undervolt a B70, check the requirements in the setup guide, then choose **Enable tuning** in **Hardware**. ArcTune guides you through setting up the driver and checking each card's factory settings. Expect a few power cycles on the first setup. [B70 setup guide](docs/development.md)
+4. In **Tuning**, try a small change with **Test 60 s**. Test your usual workload before turning on automatic restoration at startup or after sleep. [Recovery guide](docs/recovery.md)
+
+[Benchmarks](#performance-on-our-arc-pro-b70) · [Technical details](#technical-details) · [What's new in 1.3](docs/notes/1.3.0.md)
 
 <a name="why-undervolt"></a>
 
@@ -34,13 +39,11 @@ Stability varies by card. Start at factory settings and test your own workload b
 
 ![ArcTune showing separate voltage curves and power controls](docs/images/tuning.png)
 
-## Get started
+## Technical details
 
-1. [Verify the download](docs/releases.md#installation-and-recovery) and install the `.deb`.
-2. Open **Hardware** to check support. Monitoring uses available Linux sensors.
-3. For B70 undervolting, review [setup](docs/development.md) and [recovery](docs/recovery.md), then select **Enable tuning**.
-
-Guided setup targets Ubuntu x86-64, dracut and kernel `7.2.6-070206-generic`. The driver builds successfully. A fresh installation through the entire boot and recovery sequence still needs independent hardware testing.
+- **Monitoring** depends on the sensors Linux exposes for each card.
+- **B70 tuning** uses a patched Xe driver. Guided setup targets Ubuntu x86-64 with dracut and kernel `7.2.6-070206-generic`. The driver builds successfully. A fresh install through the full boot and recovery sequence still needs independent hardware testing. [Setup](docs/development.md) · [Recovery](docs/recovery.md)
+- **ArcTune 1.3** adds local Save and Load profile controls, saved-session comparisons, per-GPU and combined board energy, and restore alerts. [Release notes](https://github.com/somemoretea/ArcTune/releases/tag/v1.3.0)
 
 ![Two B70s with independent settings and combined power monitoring](docs/images/overview.png)
 
