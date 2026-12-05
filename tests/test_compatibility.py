@@ -53,6 +53,8 @@ class CompatibilityTests(unittest.TestCase):
                     "model": "Arc Pro B50",
                     "pci_id": "8086:e212",
                     "subsystem_id": None,
+                    "board_brand": None,
+                    "board_model": None,
                     "driver": "xe",
                 }
             ],

@@ -33,6 +33,7 @@ from .core import (
     undetected_arc_pro,
     session_efficiency,
 )
+from .power import WATT, board_limits, native_limits
 from .service import request
 from .setup import KERNEL, next_step
 
@@ -598,6 +599,7 @@ class Window(Adw.ApplicationWindow):
         if not c:
             p = self.panel("Monitoring only")
             self.setup_panel(p, d)
+            self.native_power_panel(d)
             if (
                 not (d.path / "tile0/gt0/arctune").is_dir()
                 or driver_setup.PENDING.exists()
@@ -662,12 +664,12 @@ class Window(Adw.ApplicationWindow):
         )
         self.power = self.slider(
             p,
-            "Power limit",
+            "Burst power limit",
             "W",
             100,
             c.factory.watts,
             draft.watts,
-            "Sustained board power limit",
+            "Board burst limit (PL2). The upper bound comes from this card’s saved factory settings.",
         )
         self.low = Gtk.SpinButton.new_with_range(400, c.factory.high, 1)
         self.low.set_value(draft.low)
@@ -762,6 +764,108 @@ class Window(Adw.ApplicationWindow):
         self.advanced.connect("notify::active", self.range_changed)
         self.syncing = False
         self.edit()
+
+    def native_power_panel(self, device):
+        limits = native_limits(device.path)
+        if not limits or driver_setup.PENDING.exists():
+            return
+        panel = self.panel("Board power limits")
+        for limit in limits:
+            title = (
+                "Sustained limit (PL1)"
+                if limit.kind == "sustained"
+                else "Burst limit (PL2)"
+            )
+            current = limit.current / WATT
+            control = self.slider(
+                panel,
+                f"{title} · {current:g} W applied",
+                "W",
+                math.ceil(limit.minimum / WATT),
+                math.floor(current),
+                math.floor(current),
+                "Lower this limit until the driver resets it. The driver may round the result.",
+            )
+            apply = button(
+                "Apply lower limit",
+                "Set the selected board limit with administrator approval",
+                lambda entry=control, saved=limit: self.apply_native_limit(
+                    device, saved, entry.get_value_as_int()
+                ),
+                "primary",
+            )
+            apply.set_sensitive(False)
+
+            def sensitivity(_, entry=control, saved=limit, action=apply):
+                action.set_sensitive(
+                    entry.get_value_as_int() * WATT < saved.current
+                    and not self.setup_busy
+                    and not self.testing()
+                    and not self.update_busy
+                )
+
+            control.connect("value-changed", sensitivity)
+            self.updates.append(
+                lambda entry=control, refresh=sensitivity: refresh(entry)
+            )
+            panel.append(row(apply))
+
+    def apply_native_limit(self, device, limit, watts):
+        if (
+            self.setup_busy
+            or self.testing()
+            or self.update_busy
+            or self.installed_update
+            or driver_setup.PENDING.exists()
+        ):
+            return
+        self.setup_busy = True
+        self.message("Waiting for administrator approval…")
+
+        def done(result, ok):
+            self.setup_busy = False
+            self.render()
+            if ok:
+                self.toast(f"Board limit applied · {result} W")
+            else:
+                self.message(result)
+            return False
+
+        def worker():
+            try:
+                result = subprocess.run(
+                    [
+                        "/usr/bin/pkexec",
+                        "/usr/bin/python3",
+                        "-IB",
+                        "/usr/lib/arctune/arctune/power.py",
+                        device.path.name,
+                        limit.kind,
+                        str(limit.current),
+                        str(watts),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode in (126, 127):
+                    GLib.idle_add(
+                        done,
+                        "Power change cancelled or administrator approval unavailable.",
+                        False,
+                    )
+                else:
+                    message = (
+                        result.stdout.strip()
+                        if result.returncode == 0
+                        else result.stderr.strip()
+                    )
+                    GLib.idle_add(
+                        done, message or "Power change failed.", result.returncode == 0
+                    )
+            except OSError as exc:
+                GLib.idle_add(done, str(exc), False)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def slider(self, p, title, unit, low, high, value, tip):
         adj = Gtk.Adjustment(
@@ -1401,10 +1505,21 @@ class Window(Adw.ApplicationWindow):
         compatible = kernel == KERNEL and os.uname().machine == "x86_64"
         driver = supported and (d.path / "tile0/gt0/arctune").is_dir()
         identity = device_identity(d.path)
+        if d.control:
+            mode = "Tuning"
+        elif native_limits(d.path):
+            mode = "Power limits"
+        else:
+            mode = "Monitoring only"
         rows = [
-            ("Mode", "Tuning" if d.control else "Monitoring only"),
+            ("Mode", mode),
             ("Linux driver", identity["driver"] or "Unavailable"),
         ]
+        board = " ".join(
+            v for v in (identity["board_brand"], identity["board_model"]) if v
+        )
+        if board:
+            rows.append(("Board", board))
         if supported:
             rows.extend(
                 [
@@ -1415,6 +1530,27 @@ class Window(Adw.ApplicationWindow):
             )
         for title, value in rows:
             p.append(row(label(title, grow=True), label(value, "muted")))
+        power_status = label("", "muted")
+        power_status.set_wrap(True)
+        p.append(power_status)
+
+        def show_power():
+            limits = board_limits(d.path)
+            labels = {
+                "sustained": "Sustained",
+                "burst": "Burst",
+                "rated": "Rated",
+                "burst_min": "Burst minimum",
+                "burst_max": "Burst maximum",
+            }
+            power_status.set_visible(bool(limits))
+            power_status.set_text(
+                "  ·  ".join(
+                    f"{labels[key]} {value:g} W" for key, value in limits.items()
+                )
+            )
+
+        self.updates.append(show_power)
         sensors = label("", "muted")
         sensors.set_wrap(True)
         p.append(row(label("Readings", grow=True), sensors))
@@ -1745,6 +1881,7 @@ class Window(Adw.ApplicationWindow):
                         key for key in SENSOR_NAMES if key not in available
                     ],
                     "sensor_sources": d.sensors.sources,
+                    "board_limits_w": board_limits(d.path),
                     "tuning": bool(d.control),
                 }
             )

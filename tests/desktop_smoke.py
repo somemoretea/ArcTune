@@ -199,6 +199,24 @@ def activate(app):
         assert report["devices"][-1]["model"] == "Arc Pro B65"
         assert report["devices"][-1]["missing_metrics"]
         assert "power" in report["devices"][-1]["missing_metrics"]
+        assert not a.native_limits(monitor_path)
+        (monitor_path / "tile0/gt0/arctune").rmdir()
+        (monitor_path / "vendor").write_text("0x8086")
+        (monitor_path / "device").write_text("0xe222")
+        (monitor_path / "driver").symlink_to("/sys/bus/pci/drivers/xe")
+        hw = monitor_path / "hwmon/hwmon0"
+        hw.mkdir(parents=True)
+        (hw / "name").write_text("xe")
+        (hw / "power1_max").write_text("195000000")
+        window.index = len(window.cards) - 1
+        window.go("Tuning")
+        assert find("Apply lower limit")
+        assert not find("Apply lower limit").get_sensitive()
+        cap = next(w for w in widgets(window.body) if isinstance(w, a.Gtk.SpinButton))
+        assert cap.get_adjustment().get_upper() == 195
+        cap.set_value(172)
+        assert find("Apply lower limit").get_sensitive()
+        assert (hw / "power1_max").read_text() == "195000000"
 
     def finish():
         assert (

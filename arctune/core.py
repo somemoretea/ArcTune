@@ -112,9 +112,18 @@ def device_identity(device):
         driver = (device / "driver").readlink().name
     except OSError:
         driver = None
+    gpu = pair("vendor", "device")
+    subsystem = pair("subsystem_vendor", "subsystem_device")
+    brands = {"1849": "ASRock", "8086": "Intel", "172f": "Sparkle", "1ef7": "Gunnir"}
+    board_models = {
+        ("8086:e223", "1849:6025"): "Arc Pro B70 Creator 32GB",
+        ("8086:e223", "8086:1701"): "Arc Pro B70 reference board",
+    }
     return {
-        "pci_id": pair("vendor", "device"),
-        "subsystem_id": pair("subsystem_vendor", "subsystem_device"),
+        "pci_id": gpu,
+        "subsystem_id": subsystem,
+        "board_brand": brands.get(subsystem.split(":")[0]) if subsystem else None,
+        "board_model": board_models.get((gpu, subsystem)),
         "driver": driver,
     }
 
