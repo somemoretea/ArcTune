@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/arctune.svg" width="82" alt=""></p>
 <h1 align="center">ArcTune</h1>
-<p align="center">Monitor your Intel Arc GPU on Linux. Lower the voltage on a supported Arc Pro B70 to get more performance at the same power limit.</p>
+<p align="center">Monitor and limit power on supported Intel Arc GPUs on Linux. Undervolt a supported Arc Pro B70 to get more performance at the same power limit.</p>
 <p align="center">
 <a href="https://github.com/somemoretea/ArcTune/releases/latest"><img alt="Stable release" src="https://img.shields.io/github/v/release/somemoretea/ArcTune?label=Download&color=19876e"></a>
 <a href="https://github.com/somemoretea/ArcTune/actions/workflows/checks.yml"><img alt="Checks" src="https://github.com/somemoretea/ArcTune/actions/workflows/checks.yml/badge.svg"></a>
@@ -20,15 +20,36 @@
 
 ## Performance on our Arc Pro B70
 
-**At the same 180 W cap, −30 mV raised the average prompt clock by 100 MHz and processed the prompt 4.3% faster.** Both settings averaged 180.4 W.
+### Power capping at factory voltage
 
-| Power limit at −30 mV | Prompt rate (gain over stock voltage) | First token | Decode rate | Total time | Board energy |
+**The 230 W cap saved 18.8% of GPU energy per request** compared with factory settings. The 180 W cap saved 29.1%, with an 8% longer request.
+
+| Power limit | Mean GPU draw | Prompt tok/s | Decode tok/s | Total time | GPU energy |
 |---|---:|---:|---:|---:|---:|
-| 275 W (factory limit) | 2,687 tok/s (+1.5%) | 11.81 s | 83.4 tok/s | 24.14 s | 1.84 Wh |
-| 230 W | 2,518 tok/s (+2.4%) | 12.61 s | 86.4 tok/s | 24.45 s | 1.56 Wh |
-| 180 W | 2,180 tok/s (+4.3%) | 14.56 s | 76.9 tok/s | 27.86 s | 1.40 Wh |
+| 275 W (factory) | 274.7 W | 2,647 | 68.6 | 26.96 s | 2.057 Wh |
+| 230 W | 230.2 W | 2,458 | 77.9 | 26.14 s | 1.671 Wh |
+| 180 W | 180.4 W | 2,090 | 73.5 | 29.10 s | 1.458 Wh |
 
-Measured on one of our two ASRock Arc Pro B70 32 GB cards with Qwen3.8-27B EXL3 4-bit, 31,744 input tokens and 1,024 output tokens. Each row averages two runs. Speculative token acceptance varied, which affects decode speed. [Stock-voltage comparisons and per-run data](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
+### What −30 mV adds at the same cap
+
+**Undervolting improved prompt throughput and reduced energy per request at every tested cap.** At 180 W, the GPU ran 100 MHz faster on average while processing the prompt. Average draw stayed within 0.5 W of the factory-voltage runs at each cap.
+
+| Power limit | Prompt tok/s | Decode tok/s | Total time | GPU energy |
+|---|---:|---:|---:|---:|
+| 275 W | 2,687 (+1.5%) | 83.4 | 24.14 s | 1.845 Wh (−10.3%) |
+| 230 W | 2,518 (+2.4%) | 86.4 | 24.45 s | 1.563 Wh (−6.4%) |
+| 180 W | 2,180 (+4.3%) | 76.9 | 27.86 s | 1.396 Wh (−4.3%) |
+
+Percentages compare against factory voltage at the same cap. Both tables use two runs per setting on one ASRock Arc Pro B70 32 GB with Qwen3.8-27B EXL3 4-bit, 31,744 input tokens and 1,024 output tokens. Speculative token acceptance varied, so prompt throughput is the cleaner speed comparison. [32K method and per-run data](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
+
+### 230 W and −50 mV versus factory settings at 126K
+
+In a separate series with 126,000 input tokens and 1,024 output tokens, **230 W and −50 mV used 13.9% less GPU energy and took 2.9% longer to finish**. Each row averages three completed runs on one ASRock B70. Both the power limit and the voltage changed in this test. [126K method and results](docs/benchmarks.md#one-card-at-a-time)
+
+| Setting | Mean GPU draw | Decode tok/s | Total time | GPU energy |
+|---|---:|---:|---:|---:|
+| 275 W / 0 mV (factory) | 274.9 W | 45.0 | 106.82 s | 8.158 Wh |
+| 230 W / −50 mV | 230.0 W | 44.4 | 109.91 s | 7.023 Wh |
 
 ## What held up in daily use
 
