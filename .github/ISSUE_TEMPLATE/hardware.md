@@ -22,4 +22,4 @@ title: "Hardware report"
 
 **Compatibility report, if available**
 
-<!-- In ArcTune 1.3, open Hardware → Copy report. Review before pasting and remove personal details from any screenshots or logs. -->
+<!-- Open Hardware → Copy report. In ArcTune 1.3.1 and later this also works when no GPU appears. Review before pasting and remove personal details from any screenshots or logs. -->
