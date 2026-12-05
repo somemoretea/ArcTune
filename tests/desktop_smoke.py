@@ -23,6 +23,14 @@ def activate(app):
     window = a.Window(app)
     window.present()
     assert not window.cards
+    a.undetected_arc_pro = lambda _: [{"model": "Arc Pro B65", "driver": None}]
+    window.go("Hardware")
+    assert (
+        window.compatibility_report()["pci_devices_without_drm"][0]["model"]
+        == "Arc Pro B65"
+    )
+    window.copy_compatibility()
+    a.undetected_arc_pro = lambda _: []
     window.go("Updates")
     assert Path("/usr/lib/arctune/docs/recovery.md").is_file()
     assert a.guide("development").startswith("file:")
@@ -170,6 +178,27 @@ def activate(app):
         assert window.combined_recording and window.testing()
         window.record(combined=True)
         assert not window.combined_recording
+
+        # A non-B70 never uses the tuning endpoint even if the node is present.
+        monitor_path = device.parent / "b65"
+        (monitor_path / "tile0/gt0/arctune").mkdir(parents=True)
+        old_request = a.request
+
+        def unexpected_request(*args, **kwargs):
+            raise AssertionError("Monitoring-only card contacted the tuning controller")
+
+        a.request = unexpected_request
+        try:
+            monitor = a.Device(monitor_path, "Arc Pro B65")
+        finally:
+            a.request = old_request
+        assert not monitor.control
+        window.cards.append(monitor)
+        window.go("Hardware")
+        report = window.compatibility_report()
+        assert report["devices"][-1]["model"] == "Arc Pro B65"
+        assert report["devices"][-1]["missing_metrics"]
+        assert "power" in report["devices"][-1]["missing_metrics"]
 
     def finish():
         assert (

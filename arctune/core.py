@@ -69,61 +69,186 @@ def number(path, scale=1):
         return None
 
 
+ARC_PRO_MODELS = {
+    "0xe212": "Arc Pro B50",
+    "0xe211": "Arc Pro B60",
+    "0xe222": "Arc Pro B65",
+    "0xe223": "Arc Pro B70",
+}
+SENSOR_NAMES = {
+    "power": "Board power",
+    "package_power": "Package power",
+    "core": "GPU temperature",
+    "memory": "Memory temperature",
+    "clock": "Clock",
+    "fan": "Fan speed",
+    "cap": "Board power limit",
+}
+
+
+def read_text(path):
+    try:
+        return path.read_text().strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def device_identity(device):
+    def pci(field):
+        value = read_text(device / field).lower()
+        if (
+            len(value) == 6
+            and value.startswith("0x")
+            and all(c in "0123456789abcdef" for c in value[2:])
+        ):
+            return value[2:]
+        return None
+
+    def pair(vendor, product):
+        first, second = pci(vendor), pci(product)
+        return f"{first}:{second}" if first and second else None
+
+    try:
+        driver = (device / "driver").readlink().name
+    except OSError:
+        driver = None
+    return {
+        "pci_id": pair("vendor", "device"),
+        "subsystem_id": pair("subsystem_vendor", "subsystem_device"),
+        "driver": driver,
+    }
+
+
 def discover(root=Path("/sys/class/drm")):
-    devices = []
-    for card in sorted(root.glob("card[0-9]*")):
-        if not card.name[4:].isdigit():
-            continue
+    devices = {}
+    cards = sorted(
+        (path for path in root.glob("card[0-9]*") if path.name[4:].isdigit()),
+        key=lambda path: int(path.name[4:]),
+    )
+    for card in cards:
         device = (card / "device").resolve()
-        try:
-            if (device / "vendor").read_text().strip() != "0x8086":
-                continue
-            code = (device / "device").read_text().strip()
-            name = "Arc Pro B70" if code == "0xe223" else "Intel GPU"
-            devices.append((device, name))
-        except OSError:
+        if read_text(device / "vendor").lower() == "0x8086":
+            code = read_text(device / "device").lower()
+            devices.setdefault(device, ARC_PRO_MODELS.get(code, "Intel GPU"))
+    return list(devices.items())
+
+
+def undetected_arc_pro(visible, root=Path("/sys/bus/pci/devices")):
+    """Report known PCI devices that have no DRM card in the app."""
+    visible = {path.resolve() for path in visible}
+    found = []
+    for device in sorted(root.iterdir()) if root.is_dir() else ():
+        if (
+            device.resolve() in visible
+            or read_text(device / "vendor").lower() != "0x8086"
+        ):
             continue
-    return devices
+        model = ARC_PRO_MODELS.get(read_text(device / "device").lower())
+        if model:
+            found.append({"model": model, **device_identity(device)})
+    return found
 
 
 class Sensors:
     def __init__(self, device):
         self.device = device
-        self.previous = None
+        self.previous = {}
+        self.sources = {}
 
     def sample(self):
-        hw = next((self.device / "hwmon").glob("hwmon*"), None)
-        if hw is None:
-            return {}
+        self.sources = {}
+        data = dict.fromkeys(SENSOR_NAMES)
         now = time.monotonic()
-        energy = number(hw / "energy1_input", 1e6)
-        power = None
-        if energy is not None and self.previous:
-            t, e = self.previous
-            if 0 < now - t < 6 and energy >= e:
-                power = (energy - e) / (now - t)
-        self.previous = (now, energy) if energy is not None else None
-        temps = {}
-        for label in hw.glob("temp*_label"):
-            try:
-                val = number(
-                    label.with_name(label.name.replace("_label", "_input")), 1000
-                )
-                if val is not None:
-                    temps[label.read_text().strip()] = val
-            except OSError:
-                pass
-        freq = self.device / "tile0/gt0/freq0"
-        return {
-            "power": power,
-            "core": temps.get("pkg"),
-            "memory": max(
-                (v for k, v in temps.items() if k.startswith("vram")), default=None
-            ),
-            "clock": number(freq / "act_freq"),
-            "fan": number(hw / "fan1_input"),
-            "cap": number(hw / "power1_cap", 1e6) or None,
+        # A component hwmon instance can sit beside the GPU's own instance.
+        nodes = {
+            p: read_text(p / "name")
+            for p in sorted((self.device / "hwmon").glob("hwmon*"))
         }
+        driver = next((name for name in ("xe", "i915") if name in nodes.values()), None)
+        hw = next((path for path, name in nodes.items() if name == driver), None)
+
+        if hw is not None:
+            self.read_power(data, hw, "power", 1, "card", now)
+            if driver == "xe":
+                self.read_power(data, hw, "package_power", 2, "pkg", now)
+            self.read_temperatures(data, hw, driver)
+            self.first(data, "fan", (hw / f"fan{i}_input" for i in range(1, 4)))
+            # PL2 burst and PL1 sustained limits use different files. Keep the
+            # existing PL2 readout when present and report which limit was read.
+            self.first(data, "cap", (hw / "power1_cap", hw / "power1_max"), 1e6)
+        else:
+            self.previous.clear()
+
+        clocks = sorted(self.device.glob("tile[0-9]*/gt[0-9]*/freq0/act_freq"))
+        self.first(
+            data,
+            "clock",
+            [
+                *clocks,
+                self.device / "gt/gt0/rps_act_freq_mhz",
+                *self.device.glob("drm/card[0-9]*/gt_act_freq_mhz"),
+            ],
+        )
+        return data
+
+    def first(self, data, key, paths, scale=1):
+        for path in paths:
+            value = number(path, scale)
+            if value is not None:
+                data[key] = value
+                self.sources[key] = path.name
+                return
+
+    def read_power(self, data, hw, key, channel, label, now):
+        path = hw / f"energy{channel}_input"
+        # An unlabeled node on these drivers uses the documented channel.
+        energy = (
+            number(path, 1e6)
+            if read_text(hw / f"energy{channel}_label").lower() in ("", label)
+            else None
+        )
+        previous = self.previous.pop(key, None)
+        if energy is not None:
+            self.sources[key] = path.name
+            self.previous[key] = (path, now, energy)
+            if previous:
+                old_path, then, old = previous
+                if old_path == path and 0 < now - then < 6 and energy >= old:
+                    data[key] = (energy - old) / (now - then)
+        if data[key] is None and read_text(hw / f"power{channel}_label").lower() in (
+            "",
+            label,
+        ):
+            self.first(
+                data,
+                key,
+                (hw / f"power{channel}_{kind}" for kind in ("average", "input")),
+                1e6,
+            )
+
+    def read_temperatures(self, data, hw, driver):
+        core = []
+        memory = []
+        for path in sorted(hw.glob("temp*_input")):
+            label = read_text(
+                path.with_name(path.name.replace("_input", "_label"))
+            ).lower()
+            if not label:
+                if driver == "xe":
+                    label = {"temp2_input": "pkg", "temp3_input": "vram"}.get(
+                        path.name, ""
+                    )
+                elif path.name == "temp1_input":
+                    label = "pkg"
+            if label in ("pkg", "package", "gpu"):
+                core.append(path)
+            elif label.startswith("vram"):
+                value = number(path, 1000)
+                if value is not None:
+                    memory.append((value, path.name))
+        self.first(data, "core", core, 1000)
+        if memory:
+            data["memory"], self.sources["memory"] = max(memory)
 
 
 class Recording:

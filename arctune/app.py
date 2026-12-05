@@ -6,6 +6,7 @@ import threading
 import json
 import math
 import os
+import platform
 import time
 from collections import deque
 from dataclasses import asdict
@@ -19,6 +20,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import VERSION, updates, driver as driver_setup
 from .core import (
+    SENSOR_NAMES,
     LiveStats,
     Recording,
     Sensors,
@@ -27,6 +29,8 @@ from .core import (
     combined_sample,
     curve,
     discover,
+    device_identity,
+    undetected_arc_pro,
     session_efficiency,
 )
 from .service import request
@@ -172,6 +176,9 @@ class Remote:
         self.call("keep" if keep else "revert")
 
 
+HARDWARE_REPORT = f"https://github.com/{updates.REPO}/issues/new?template=hardware.md"
+
+
 class Device:
     def __init__(self, path, name):
         self.name = name
@@ -194,7 +201,10 @@ class Device:
 
     def refresh(self):
         try:
-            if not (self.path / "tile0/gt0/arctune").exists():
+            if (
+                self.name != "Arc Pro B70"
+                or not (self.path / "tile0/gt0/arctune").exists()
+            ):
                 self.control = None
                 self.error = ""
                 return
@@ -357,10 +367,7 @@ class Window(Adw.ApplicationWindow):
             self.updates_page()
             self.update()
             return
-        if not self.cards and self.page not in ("Profiles", "Sessions"):
-            if self.page == "Hardware":
-                self.driver_panel()
-                self.body.append(self.setup_links())
+        if not self.cards and self.page not in ("Hardware", "Profiles", "Sessions"):
             self.body.append(label("No Intel GPUs detected"))
             return
         getattr(
@@ -475,6 +482,22 @@ class Window(Adw.ApplicationWindow):
                     )
                 )
             p.append(metrics)
+            package = label("", "muted")
+            p.append(package)
+
+            def package_readout(c=d, control=package):
+                latest = c.history[-1]
+                visible = (
+                    latest.get("power") is None
+                    and latest.get("package_power") is not None
+                )
+                control.set_visible(visible)
+                if visible:
+                    control.set_text(
+                        "Package power  " + fmt(latest["package_power"], " W")
+                    )
+
+            self.updates.append(package_readout)
             stats = Gtk.Expander(label="Statistics")
             grid = box(True, 8)
             stats.set_child(grid)
@@ -528,7 +551,8 @@ class Window(Adw.ApplicationWindow):
             )
         p = self.panel()
         fields = {
-            "Power (W)": "power",
+            "Board power (W)": "power",
+            "Package power (W)": "package_power",
             "Clock (MHz)": "clock",
             "Core (°C)": "core",
             "Memory (°C)": "memory",
@@ -1375,20 +1399,38 @@ class Window(Adw.ApplicationWindow):
         supported = d.name == "Arc Pro B70"
         kernel = os.uname().release
         compatible = kernel == KERNEL and os.uname().machine == "x86_64"
-        driver = (d.path / "tile0/gt0/arctune").is_dir()
-        for title, value in [
+        driver = supported and (d.path / "tile0/gt0/arctune").is_dir()
+        identity = device_identity(d.path)
+        rows = [
             ("Mode", "Tuning" if d.control else "Monitoring only"),
-            ("Kernel", kernel + (" · Tested" if compatible else " · Untested")),
-            (
-                "Sensors",
-                "Available"
-                if any(v is not None for v in d.history[-1].values())
-                else "No readings",
-            ),
-            ("Tuning driver", "Detected" if driver else "Missing"),
-            ("Controller", "Connected" if d.control else "Disconnected"),
-        ]:
+            ("Linux driver", identity["driver"] or "Unavailable"),
+        ]
+        if supported:
+            rows.extend(
+                [
+                    ("Kernel", kernel + (" · Tested" if compatible else " · Untested")),
+                    ("Tuning driver", "Detected" if driver else "Missing"),
+                    ("Controller", "Connected" if d.control else "Disconnected"),
+                ]
+            )
+        for title, value in rows:
             p.append(row(label(title, grow=True), label(value, "muted")))
+        sensors = label("", "muted")
+        sensors.set_wrap(True)
+        p.append(row(label("Readings", grow=True), sensors))
+
+        def readings():
+            current = d.history[-1]
+            available = [
+                title
+                for key, title in SENSOR_NAMES.items()
+                if current.get(key) is not None
+            ]
+            sensors.set_text(", ".join(available) or "Waiting for readings")
+
+        self.updates.append(readings)
+        if not supported:
+            return
         if d.restore_notice:
             msg = label(
                 f"{d.restore_notice['title']} · {d.restore_notice['detail']}", "error"
@@ -1661,12 +1703,20 @@ class Window(Adw.ApplicationWindow):
         for i, d in enumerate(self.cards):
             p = self.panel(f"GPU {i + 1}   ·   {d.name}")
             self.setup_panel(p, d)
+        if not self.cards:
+            self.panel().append(label("No Intel GPUs detected"))
+        for gpu in undetected_arc_pro(d.path for d in self.cards):
+            panel = self.panel(gpu["model"])
+            driver = gpu["driver"] or "No Linux driver bound"
+            panel.append(
+                label(f"PCI device found · {driver} · No display device", "muted")
+            )
         self.body.append(self.setup_links())
         self.body.append(
             row(
                 button(
                     "Copy report",
-                    "Copy GPU models, readings and tuning availability",
+                    "Copy card identification and sensor availability",
                     self.copy_compatibility,
                 ),
                 button(
@@ -1674,23 +1724,45 @@ class Window(Adw.ApplicationWindow):
                     "Save a compatibility report",
                     lambda: self.export(self.compatibility_report()),
                 ),
+                Gtk.LinkButton(uri=HARDWARE_REPORT, label="Report hardware"),
             )
         )
 
     def compatibility_report(self):
-        return {
-            "version": VERSION,
-            "kernel": os.uname().release.split("-")[0],
-            "devices": [
+        devices = []
+        for d in self.cards:
+            available = [
+                key
+                for key in SENSOR_NAMES
+                if any(sample.get(key) is not None for sample in d.history)
+            ]
+            devices.append(
                 {
                     "model": d.name,
-                    "metrics": [
-                        key for key, value in d.history[-1].items() if value is not None
+                    **device_identity(d.path),
+                    "metrics": available,
+                    "missing_metrics": [
+                        key for key in SENSOR_NAMES if key not in available
                     ],
+                    "sensor_sources": d.sensors.sources,
                     "tuning": bool(d.control),
                 }
-                for d in self.cards
-            ],
+            )
+        try:
+            distribution = platform.freedesktop_os_release()
+        except OSError:
+            distribution = {}
+        return {
+            "version": VERSION,
+            "distribution": {
+                key: distribution[key]
+                for key in ("ID", "VERSION_ID")
+                if key in distribution
+            },
+            "kernel": os.uname().release.split("-")[0],
+            "architecture": os.uname().machine,
+            "devices": devices,
+            "pci_devices_without_drm": undetected_arc_pro(d.path for d in self.cards),
         }
 
     def copy_compatibility(self):
