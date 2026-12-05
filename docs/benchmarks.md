@@ -25,6 +25,15 @@ Changes with −30 mV at the same power limit. Positive throughput changes mean 
 
 [Per-request CSV](benchmarks-32k.csv)
 
+### Why the 230 W runs generated tokens faster
+
+At factory voltage, both 275 W runs processed the prompt in about 12.0 s. Both 230 W runs took about 12.9 s. During generation, the 230 W runs accepted a higher share of speculative draft tokens in the vLLM logs. Accepting more tokens per verification step can increase measured decode throughput even when the GPU runs at a lower clock. With two runs per setting and varying draft acceptance, these measurements cannot isolate the power cap's effect on generation speed. [How vLLM measures draft acceptance](https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/)
+
+| Power limit at factory voltage | Decode, run 1 | Decode, run 2 | Mean decode clock |
+|---|---:|---:|---:|
+| 275 W | 64.80 tok/s | 72.32 tok/s | 2,692 MHz |
+| 230 W | 71.65 tok/s | 84.10 tok/s | 2,456 MHz |
+
 ### Method
 
 - 31,744 input and 1,024 output tokens per run at 32,768 total context. Same synthetic prompt, temperature 0, seed 42 and prefix caching disabled. A full request warmed the server before timing. Automatic fans, 1,200–2,800 MHz limits and a 30-second pause between requests.

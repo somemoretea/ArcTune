@@ -24,17 +24,19 @@
 
 **The 230 W cap saved 18.8% of GPU energy per request** compared with factory settings. The 180 W cap saved 29.1%, with an 8% longer request.
 
-| Power limit | Mean GPU draw | Prompt tok/s | Decode tok/s | Total time | GPU energy |
+| Power limit | Mean GPU draw | Prompt tok/s | Observed decode tok/s | Total time | GPU energy |
 |---|---:|---:|---:|---:|---:|
 | 275 W (factory) | 274.7 W | 2,647 | 68.6 | 26.96 s | 2.057 Wh |
 | 230 W | 230.2 W | 2,458 | 77.9 | 26.14 s | 1.671 Wh |
 | 180 W | 180.4 W | 2,090 | 73.5 | 29.10 s | 1.458 Wh |
 
+The 230 W runs accepted more speculative draft tokens during generation. That can raise decode tok/s even at lower clocks. The 275 W runs processed the same prompt faster. [Run-by-run comparison](docs/benchmarks.md#why-the-230-w-runs-generated-tokens-faster)
+
 ### What −30 mV adds at the same cap
 
 **Undervolting improved prompt throughput and reduced energy per request at every tested cap.** At 180 W, the GPU ran 100 MHz faster on average while processing the prompt. Average draw stayed within 0.5 W of the factory-voltage runs at each cap.
 
-| Power limit | Prompt tok/s | Decode tok/s | Total time | GPU energy |
+| Power limit | Prompt tok/s | Observed decode tok/s | Total time | GPU energy |
 |---|---:|---:|---:|---:|
 | 275 W | 2,687 (+1.5%) | 83.4 | 24.14 s | 1.845 Wh (−10.3%) |
 | 230 W | 2,518 (+2.4%) | 86.4 | 24.45 s | 1.563 Wh (−6.4%) |
