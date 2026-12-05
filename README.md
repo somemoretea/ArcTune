@@ -20,29 +20,29 @@
 
 ## Performance on our Arc Pro B70
 
-### Power capping at factory voltage
+### Power capping at factory voltage · 16K
 
-**The 230 W cap saved 18.8% of GPU energy per request** compared with factory settings. The 180 W cap saved 29.1%, with an 8% longer request.
+**The 230 W cap used 17.4% less GPU energy per request than factory settings.** The 180 W cap drew about 50 W less than 230 W, but the longer request used slightly more energy.
 
 | Power limit | Mean GPU draw | Prompt tok/s | Observed decode tok/s | Total time | GPU energy |
 |---|---:|---:|---:|---:|---:|
-| 275 W (factory) | 274.7 W | 2,647 | 68.6 | 26.96 s | 2.057 Wh |
-| 230 W | 230.2 W | 2,458 | 77.9 | 26.14 s | 1.671 Wh |
-| 180 W | 180.4 W | 2,090 | 73.5 | 29.10 s | 1.458 Wh |
+| 275 W (factory) | 274.5 W | 2,937 | 81.59 | 17.84 s | 1.360 Wh |
+| 230 W | 230.3 W | 2,733 | 85.72 | 17.57 s | 1.124 Wh |
+| 180 W | 180.5 W | 2,317 | 62.45 | 23.02 s | 1.154 Wh |
 
-The 230 W runs accepted more speculative draft tokens during generation. That can raise decode tok/s even at lower clocks. The 275 W runs processed the same prompt faster. [Run-by-run comparison](docs/benchmarks.md#why-the-230-w-runs-generated-tokens-faster)
+The 275 W and 230 W runs traded places in generation speed between repeats. At 275 W the GPU processed the prompt faster. At 230 W vLLM accepted more draft tokens on average, which can raise decode throughput.
 
-### What −30 mV adds at the same cap
+### What −35 mV adds at the same cap · 16K
 
-**Undervolting improved prompt throughput and reduced energy per request at every tested cap.** At 180 W, the GPU ran 100 MHz faster on average while processing the prompt. Average draw stayed within 0.5 W of the factory-voltage runs at each cap.
+**Prompt throughput rose 2.7% at 230 W and 4.9% at 180 W.** Observed generation speed changed by about 1% or less, within the variation between runs.
 
 | Power limit | Prompt tok/s | Observed decode tok/s | Total time | GPU energy |
 |---|---:|---:|---:|---:|
-| 275 W | 2,687 (+1.5%) | 83.4 | 24.14 s | 1.845 Wh (−10.3%) |
-| 230 W | 2,518 (+2.4%) | 86.4 | 24.45 s | 1.563 Wh (−6.4%) |
-| 180 W | 2,180 (+4.3%) | 76.9 | 27.86 s | 1.396 Wh (−4.3%) |
+| 275 W | 2,989 (+1.7%) | 80.93 | 17.79 s | 1.359 Wh |
+| 230 W | 2,807 (+2.7%) | 86.46 | 17.31 s | 1.108 Wh |
+| 180 W | 2,430 (+4.9%) | 63.13 | 22.54 s | 1.130 Wh |
 
-Percentages compare against factory voltage at the same cap. Both tables use two runs per setting on one ASRock Arc Pro B70 32 GB with Qwen3.8-27B EXL3 4-bit, 31,744 input tokens and 1,024 output tokens. Speculative token acceptance varied, so prompt throughput is the cleaner speed comparison. [32K method and per-run data](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
+Measured on one ASRock Arc Pro B70 32 GB using Qwen3.8-27B Uncensored EXL3 4-bit, with 15,360 input and 1,024 output tokens. Each setting averages two runs, with three at 275 W / 0 mV. [16K method and per-run data](docs/benchmarks.md#16k-power-and-voltage-sweep--gpu-2) · [Earlier 32K comparison](docs/benchmarks.md#32k-fixed-power-comparison--gpu-2)
 
 ### 230 W and −50 mV versus factory settings at 126K
 

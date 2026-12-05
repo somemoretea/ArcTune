@@ -2,6 +2,33 @@
 
 Test hardware consisted of two ASRock Intel Arc Pro B70 32 GB cards. Cards A and B are separate physical boards.
 
+## 16K power and voltage sweep · GPU 2
+
+One ASRock Arc Pro B70 32 GB ran the B70 Launcher preset for Qwen3.8-27B Uncensored, EXL3 4-bit, on Linux 7.2.6. The launcher exposed GPU 2 only and capped context at 16,384 tokens. The request used 15,360 input and 1,024 output tokens with FP8 KV cache and three-token MTP speculation. Every setting had two measured runs, with an extra factory-voltage 275 W run.
+
+| Limit | Offset | Runs | Prompt tok/s | Decode tok/s | Draft acceptance | First token | Total time | Mean W | Wh/request | Decode MHz | Peak GPU °C |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 275 W | 0 mV | 3 | 2,937 | 81.59 | 75.1% | 5.23 s | 17.84 s | 274.5 | 1.360 | 2,640 | 65.3 |
+| 275 W | −35 mV | 2 | 2,989 | 80.93 | 72.8% | 5.14 s | 17.79 s | 275.1 | 1.359 | 2,743 | 66.5 |
+| 230 W | 0 mV | 2 | 2,733 | 85.72 | 86.5% | 5.62 s | 17.57 s | 230.3 | 1.124 | 2,436 | 63.5 |
+| 230 W | −35 mV | 2 | 2,807 | 86.46 | 85.8% | 5.47 s | 17.31 s | 230.3 | 1.108 | 2,493 | 64.0 |
+| 180 W | 0 mV | 2 | 2,317 | 62.45 | 66.7% | 6.63 s | 23.02 s | 180.5 | 1.154 | 2,034 | 60.0 |
+| 180 W | −35 mV | 2 | 2,430 | 63.13 | 65.0% | 6.32 s | 22.54 s | 180.4 | 1.130 | 2,110 | 61.5 |
+
+[Download all 13 measured runs](benchmarks-16k.csv), including clocks, peak VRAM temperature, speculative token counts and output hashes.
+
+### The third 275 W run
+
+At factory voltage, the 275 W runs measured **73.36, 88.28 and 83.13 decode tok/s**, accepting **64.7%, 83.8% and 76.8%** of draft tokens. The first run started at 50 °C, the second at 59 °C and the third at 57 °C. The confirmation run followed a fresh server launch and two full warm-up requests, including one at 275 W and factory voltage.
+
+The third result was 5.8% below the second, so all three are included in the main average. The last two alone averaged **85.70 tok/s**, essentially the same as **85.72 tok/s** at 230 W. vLLM completed roughly 25 speculative verification steps per second across all three 275 W runs. The number of tokens accepted per step varied. The result leaves the cause of the first run's lower acceptance unresolved.
+
+### Method
+
+- Same synthetic prompt, temperature 0 and seed 42. Prefix caching was off. The server handled one sequence at a time. The initial two passes used a full warm-up request and 15 seconds between measurements. Each pass ran factory voltage before −35 mV. The second pass reversed the cap order.
+- Prompt rate divides input tokens by time to first output. Decode rate measures streamed generation from first to last output. Draft acceptance comes from vLLM counter deltas around the timed request. The generated text hashes differed across runs, so decode tok/s includes variation in the output and speculative acceptance.
+- ArcTune verified the voltage and power settings at each cap. Fans were automatic and the clock range was 1,200–2,800 MHz. Energy covers the GPU board only. Every measured request completed with the expected token counts and passed the short correctness checks. No new GPU faults appeared in the kernel log.
+
 ## 32K fixed-power comparison · GPU 2
 
 Qwen3.8-27B Uncensored, 4-bit EXL3, one Arc Pro B70 on Linux 7.2.6. Each row averages two runs. The 275 W rows use the factory power limit. At 180 W, −30 mV increased average prompt clocks by 100 MHz and reduced time to first token by 0.63 seconds, with both settings averaging 180.4 W.
